@@ -1,5 +1,7 @@
 # 安糖心语 Java 后端
 
+内部接口 `GET /internal/glucose-readings/recent.csv?days=14` 可下载当前患者最近的血糖记录。沿用列表接口的内部令牌、患者角色和患者 ID 请求头，支持 1 至 90 天，最多返回最近 200 条有效记录。CSV 包含带时区的测量时间和以 mg/dL 为单位的血糖值，按测量时间倒序排列。空结果只返回表头。
+
 Java 17、Spring Boot、Spring Security Crypto、MyBatis-Plus 和 PostgreSQL。Java 实现账号、医护协同和血糖业务，FastAPI 保留公开的请求校验、身份依赖和响应格式，Agent 与客户端沿用原来的入口。
 
 | 业务 | 启用 Java 业务开关后的职责 |

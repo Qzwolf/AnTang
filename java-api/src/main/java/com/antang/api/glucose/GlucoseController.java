@@ -12,6 +12,9 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.ResponseEntity;
 import org.springframework.transaction.TransactionException;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -56,6 +59,19 @@ public class GlucoseController {
             @RequestParam(defaultValue = "7") int days) {
         checkRead(token, role, days);
         return glucoseService.summary(patientId, days);
+    }
+
+    @GetMapping(value = "/recent.csv", produces = "text/csv;charset=UTF-8")
+    public ResponseEntity<String> recentCsv(
+            @RequestHeader(name = "X-Internal-Token", defaultValue = "") String token,
+            @RequestHeader(name = "X-User-Role", defaultValue = "") String role,
+            @RequestHeader("X-Patient-Id") UUID patientId,
+            @RequestParam(defaultValue = "14") int days) {
+        checkRead(token, role, days);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"recent-glucose.csv\"")
+                .body(GlucoseCsv.format(glucoseService.list(patientId, days)));
     }
 
     @PostMapping
