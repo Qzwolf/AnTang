@@ -10,6 +10,13 @@ class Settings(BaseSettings):
 
     # 本机基础联调可显式禁用 AI；完整模式仍由后面的校验器检查凭据。
     local_basic_mode: bool = False
+    java_api_base_url: str = ""
+    java_api_internal_token: SecretStr = SecretStr("")
+    java_session_state_enabled: bool = False
+    java_login_events_enabled: bool = False
+    java_login_rate_limit_enabled: bool = False
+    java_chat_progress_enabled: bool = False
+    java_business_enabled: bool = False
     hachimi_api_key: SecretStr = SecretStr("")
     hachimi_model_name: str = ""
     # 主动关怀可以单独跑在另一个模型上：它深夜自己发消息，错一句的代价比对话高。
@@ -155,6 +162,22 @@ class Settings(BaseSettings):
         if configured:
             return configured
         return self.hachimi_model_name
+
+    @model_validator(mode="after")
+    def validate_java_api(self) -> Self:
+        if (
+            self.java_session_state_enabled
+            or self.java_login_rate_limit_enabled
+            or self.java_chat_progress_enabled
+            or self.java_business_enabled
+        ) and not self.java_api_base_url.strip().rstrip("/"):
+            raise ValueError("启用 Java 功能时必须配置 JAVA_API_BASE_URL")
+        if (
+            self.java_api_base_url.strip()
+            and not self.java_api_internal_token.get_secret_value().strip()
+        ):
+            raise ValueError("启用 Java 血糖服务时必须配置 JAVA_API_INTERNAL_TOKEN")
+        return self
 
     @model_validator(mode="after")
     def validate_hindsight(self) -> Self:

@@ -1,0 +1,31 @@
+server:
+  address: ${JAVA_API_BIND_ADDRESS:127.0.0.1}
+  port: ${JAVA_API_PORT:8081}
+spring:
+  datasource:
+    url: ${JAVA_API_JDBC_URL}
+    username: ${JAVA_API_DB_USER}
+    password: ${JAVA_API_DB_PASSWORD}
+  jackson:
+    property-naming-strategy: SNAKE_CASE
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    arg-name-based-constructor-auto-mapping: true
+antang:
+  internal-token: ${JAVA_API_INTERNAL_TOKEN}
+  business:
+    enabled: ${JAVA_BUSINESS_ENABLED:false}
+    jwt-secret: ${JWT_SECRET:}
+    access-token-minutes: ${ACCESS_TOKEN_MINUTES:15}
+    refresh-token-days: ${REFRESH_TOKEN_DAYS:30}
+  redis:
+    enabled: ${JAVA_REDIS_ENABLED:false}
+    address: ${JAVA_REDIS_ADDRESS:redis://127.0.0.1:56379}
+    password: ${JAVA_REDIS_PASSWORD:}
+  login-events:
+    enabled: ${JAVA_LOGIN_EVENTS_ENABLED:false}
+    nameserver: ${JAVA_ROCKETMQ_NAMESERVER:127.0.0.1:9876}
+    mysql-url: ${JAVA_LOGIN_MYSQL_URL:}
+    mysql-user: ${JAVA_LOGIN_MYSQL_USER:}
+    mysql-password: ${JAVA_LOGIN_MYSQL_PASSWORD:}

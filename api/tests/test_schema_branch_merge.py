@@ -17,6 +17,7 @@ from antang_api.database import Base
 from antang_api.settings import settings
 
 API = Path(__file__).resolve().parents[1]
+MIGRATION_HEAD = "x31ce4d57f60"
 
 
 @pytest.mark.parametrize("parent", ["k48e9f1a6b52", "q64b9d6e0c83"])
@@ -86,7 +87,7 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
                 await connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 )
-            ).scalar_one() == "m2a3b4c5d6e7"
+            ).scalar_one() == MIGRATION_HEAD
     finally:
         await database.dispose()
         async with admin.connect() as connection:
@@ -96,4 +97,4 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
 
 def test_unified_schema_has_one_head():
     config = Config(str(API / "alembic.ini"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["m2a3b4c5d6e7"]
+    assert ScriptDirectory.from_config(config).get_heads() == [MIGRATION_HEAD]

@@ -8,7 +8,6 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from antang_api.behavioral import record_behavior
 from antang_api.models import PatientAccessAudit, PersonalProfile, User, UserRole
 from antang_api.patient_access import set_user_role
 
@@ -233,75 +232,6 @@ async def test_role_change_and_disabled_accounts_take_effect_on_existing_session
     stored_clinician.is_active = False
     await db_session.commit()
     assert (await client.get(root, headers=ch)).status_code == 401
-
-
-async def test_only_the_authorized_clinician_sees_the_scale_scores(
-    client: AsyncClient, db_session: AsyncSession
-):
-    """回避分只给医生：患者自己提交后拿不到分数，授权医护才看得到。"""
-
-    patient, ph = await account(client, db_session)
-    clinician, ch = await account(client, db_session, UserRole.CLINICIAN)
-    stranger, sh = await account(client, db_session, UserRole.CLINICIAN)
-    root = f"/api/v1/patients/{patient['id']}/psychosocial-assessment"
-    assert (await grant(client, ph, clinician["id"])).status_code == 201
-
-    recorded = await client.post(
-        "/api/v1/health-profile/psychosocial-assessment",
-        headers=ph,
-        json={
-            "fear_behavior_percent": 40,
-            "fear_worry_percent": 60,
-            "gold_score": 5,
-            "assessed_at": datetime.now(UTC).isoformat(),
-        },
-    )
-    assert recorded.status_code == 201
-    # 患者端的分数只为兼容旧安装包的解析器而保留，界面不渲染；医护端才是给人看的。
-    assert recorded.json()["fear_percent"] == 50
-    assert recorded.json()["fear_high"] is True
-
-    body = (await client.get(root, headers=ch)).json()
-    assert body["fear_behavior_percent"] == 40
-    assert body["fear_worry_percent"] == 60
-    assert body["fear_percent"] == 50
-    assert body["quadrant"] == "high_fear_impaired_awareness"
-    assert body["weekly_contact_limit"] == 4
-
-    assert (await client.get(root, headers=sh)).status_code == 403
-    assert (await client.get(root)).status_code == 401
-
-
-async def test_clinician_keeps_a_behavior_the_patient_deleted(
-    client: AsyncClient, db_session: AsyncSession
-):
-    """患者删掉自己的记录只影响本人；授权医护仍看得到，并标出「患者已删除」。"""
-
-    patient, ph = await account(client, db_session)
-    clinician, ch = await account(client, db_session, UserRole.CLINICIAN)
-    root = f"/api/v1/patients/{patient['id']}/behavior-logs"
-    assert (await grant(client, ph, clinician["id"])).status_code == 201
-
-    recorded = record_behavior(
-        db_session,
-        user_id=UUID(patient["id"]),
-        kind="insulin_change",
-        count=1,
-        occurred_at=datetime.now(UTC),
-        note="自己把晚饭前的量从 8 加到 12",
-    )
-    await db_session.flush()
-    log_id = str(recorded.id)
-
-    assert (
-        await client.delete(f"/api/v1/health-profile/fear-behavior/{log_id}", headers=ph)
-    ).status_code == 204
-    assert (await client.get("/api/v1/health-profile/fear-behavior", headers=ph)).json() == []
-
-    body = (await client.get(root, headers=ch)).json()
-    assert [item["id"] for item in body["items"]] == [log_id]
-    assert body["items"][0]["deleted_by_patient"] is True
-    assert body["items"][0]["label"] == "自行调整胰岛素剂量"
 
 
 async def test_patient_list_paginates_only_authorized_patients(

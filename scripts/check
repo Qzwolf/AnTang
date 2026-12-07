@@ -28,9 +28,14 @@ check_api() {
     bash scripts/test-api
 }
 
+check_java() {
+    mvn -B -f "$project_dir/java-api/pom.xml" verify
+}
+
 case "${1:-all}" in
     mobile) check_mobile ;;
     api) check_api "${2:-}" ;;
+    java) check_java ;;
     all) check_mobile; check_api ;;
-    *) echo '用法：bash scripts/check [mobile|api|all]' >&2; exit 2 ;;
+    *) echo '用法：bash scripts/check [mobile|api|java|all]' >&2; exit 2 ;;
 esac

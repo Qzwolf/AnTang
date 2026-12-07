@@ -68,6 +68,10 @@ class StudyEventResponse(BaseModel):
     source_ref: str
 
 
+class ClinicalStudyEvents(BaseModel):
+    events: list[StudyEventResponse]
+
+
 class StudyResponse(BaseModel):
     dataset: str
     insulin_type: str | None

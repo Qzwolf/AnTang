@@ -38,7 +38,6 @@ export const BEHAVIOR_LABELS: Record<string, string> = {
   comfort_meal: '因为担心而加餐',
   exercise_avoidance: '回避运动',
   insulin_hold: '自行减少胰岛素',
-  insulin_change: '自行调整胰岛素剂量',
 };
 
 const BEHAVIOR_ORDER = [
@@ -47,7 +46,6 @@ const BEHAVIOR_ORDER = [
   'comfort_meal',
   'exercise_avoidance',
   'insulin_hold',
-  'insulin_change',
 ];
 
 export type FearBehaviorSectionProps = {
@@ -59,22 +57,11 @@ export type FearBehaviorSectionProps = {
     | 'deleteFearBehaviorLog'
     | 'deleteBeliefEvent'
   >;
-  /**
-   * 同一份数据按需求拆成三块：
-   * - `all`：行为标签 + 反复出现的念头 + 可删记录（默认，保持旧行为）
-   * - `beliefs`：只出「反复出现的念头」，放在沟通方式自评下面
-   * - `records`：只出逐条记录与撤回
-   * 拆开是因为两件事对患者的含义不同：念头是理解，记录是管理权。
-   */
-  mode?: 'all' | 'beliefs' | 'records';
 };
 
 type PendingDelete = { kind: 'behavior' | 'belief'; id: string };
 
-export function FearBehaviorSection({
-  api,
-  mode = 'all',
-}: FearBehaviorSectionProps) {
+export function FearBehaviorSection({ api }: FearBehaviorSectionProps) {
   const [summary, setSummary] = useState<FearSummary | null>(null);
   const [logs, setLogs] = useState<FearBehaviorLog[]>([]);
   const [events, setEvents] = useState<BeliefEventRecord[]>([]);
@@ -83,9 +70,6 @@ export function FearBehaviorSection({
   const [actionError, setActionError] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingDelete | null>(null);
   const [deleting, setDeleting] = useState(false);
-  // 念头默认收起：摊开「低血糖会死」这类原话对刚从低血糖里缓过来的人是加码，
-  // 想看的自己点开，不想看的不用被一次全灌进来。
-  const [showBeliefs, setShowBeliefs] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -142,18 +126,8 @@ export function FearBehaviorSection({
 
   return (
     <View style={styles.card}>
-      <View style={styles.kickerPill}>
-        <Text style={styles.kicker}>
-          {mode === 'records' ? '记录' : mode === 'beliefs' ? '念头' : '行为记录'}
-        </Text>
-      </View>
-      <Text style={styles.title}>
-        {mode === 'records'
-          ? '我的记录与撤回'
-          : mode === 'beliefs'
-            ? '反复出现的念头'
-            : '你最近在做什么'}
-      </Text>
+      <Text style={styles.kicker}>行为记录</Text>
+      <Text style={styles.title}>你最近在做什么</Text>
 
       {loading ? (
         <View style={styles.loadingRow}>
@@ -162,59 +136,52 @@ export function FearBehaviorSection({
         </View>
       ) : loadError !== null ? (
         <Text style={styles.errorText}>{loadError}</Text>
-      ) : mode === 'records' || summary === null ? null : isEmpty(summary) ? (
+      ) : summary === null ? null : isEmpty(summary) ? (
         <Text style={styles.description}>
           还没有记录。聊天时顺口提到的「刚才又测了一次」「今晚不敢跑步」这类事，糖糖会记在这里，下次就记得了。
         </Text>
       ) : (
         <View>
-          {mode === 'all' ? (
-            <>
-              <Text style={styles.description}>
-                {mentionSentence(summary)}这些是聊天里顺口提到的，不是量表，也不打分。
-              </Text>
+          <Text style={styles.description}>
+            最近 {windowDays(summary)} 天，聊天里提到这些：
+          </Text>
 
-              {/* 行为改成可换行的小标签：原来是「标签 ─ 次数」两列，次数撤掉后
-                  右侧会空出一大块，看着像排版坏了。 */}
-              <View style={styles.chips}>
-                {BEHAVIOR_ORDER.filter(
-                  (kind) => (summary.behaviorCounts[kind] ?? 0) > 0,
-                ).map((kind) => (
-                  <View key={kind} style={styles.chip}>
-                    <View style={styles.rowDot} />
-                    <Text style={styles.rowLabel}>{behaviorLabel(kind)}</Text>
-                  </View>
-                ))}
-              </View>
-            </>
-          ) : (
-            <Text style={styles.description}>
-              这些是你在聊天里说过的想法，原话留着。不想看可以收起，想删可以到下面「我的记录与撤回」里删。
+          {BEHAVIOR_ORDER.filter(
+            (kind) => (summary.behaviorCounts[kind] ?? 0) > 0,
+          ).map((kind) => (
+            <View key={kind} style={styles.row}>
+              <Text style={styles.rowLabel}>{behaviorLabel(kind)}</Text>
+              <Text style={styles.rowValue}>
+                {summary.behaviorCounts[kind]} 次
+              </Text>
+            </View>
+          ))}
+
+          {summary.monitoringWeekly > 0 ? (
+            <Text style={styles.metaText}>
+              反复确认血糖平均每周 {formatRate(summary.monitoringWeekly)} 次。
             </Text>
-          )}
+          ) : null}
+
+          {summary.avoidanceWeekly > 0 ? (
+            <Text style={styles.metaText}>
+              因担心而回避运动或自行减药，平均每周{' '}
+              {formatRate(summary.avoidanceWeekly)} 次。
+            </Text>
+          ) : null}
 
           {summary.beliefs.length > 0 ? (
             <View style={styles.beliefBlock}>
-              <Pressable
-                accessibilityLabel={
-                  showBeliefs ? '收起反复出现的念头' : '展开反复出现的念头'
-                }
-                accessibilityRole="button"
-                onPress={() => setShowBeliefs((current) => !current)}
-                style={styles.sectionHead}
-              >
-                <View style={[styles.sectionBar, styles.sectionBarBelief]} />
-                <Text style={styles.subtitle}>反复出现的念头</Text>
-                <Text style={styles.sectionAction}>
-                  {showBeliefs ? '收起' : '展开'}
-                </Text>
-              </Pressable>
-              {showBeliefs
-                ? summary.beliefs.map((belief) => (
-                    <BeliefRow belief={belief} key={belief.beliefCode} />
-                  ))
-                : null}
+              <Text style={styles.subtitle}>反复出现的念头</Text>
+              {summary.beliefs.map((belief) => (
+                <BeliefRow belief={belief} key={belief.beliefCode} />
+              ))}
             </View>
+          ) : null}
+
+          {summary.discrepancy !== 'unknown' &&
+          summary.discrepancyNote.length > 0 ? (
+            <Text style={styles.noteText}>{summary.discrepancyNote}</Text>
           ) : null}
         </View>
       )}
@@ -223,21 +190,14 @@ export function FearBehaviorSection({
         <Text style={styles.errorText}>{actionError}</Text>
       ) : null}
 
-      {mode !== 'beliefs' &&
-      !loading &&
-      loadError === null &&
-      (logs.length > 0 || events.length > 0) ? (
+      {logs.length > 0 || events.length > 0 ? (
         <View style={styles.recordsBlock}>
-          <View style={styles.sectionHead}>
-            <View style={[styles.sectionBar, styles.sectionBarRecords]} />
-            <Text style={styles.subtitle}>记录</Text>
-          </View>
+          <Text style={styles.subtitle}>可以删掉的记录</Text>
           <Text style={styles.description}>
-            每一条都是聊天里你自己说的。删掉就从你的记录里消失，所以先确认一次。
+            每一条都是聊天里你自己说的。删掉就真的没了，所以先确认一次。
           </Text>
           {logs.map((log) => (
             <RecordRow
-              accent="behavior"
               body={log.note}
               deleting={deleting}
               key={log.id}
@@ -253,7 +213,6 @@ export function FearBehaviorSection({
           ))}
           {events.map((event) => (
             <RecordRow
-              accent="belief"
               body={`「${event.quote}」`}
               deleting={deleting}
               key={event.id}
@@ -268,21 +227,14 @@ export function FearBehaviorSection({
         </View>
       ) : null}
 
-      {mode === 'beliefs' ? null : mode === 'records' ? (
-        <Text style={styles.noteText}>
-          这里只列你自己说过的事，不是量表分数。删掉就从你的记录里消失，删之前会再问一次。
-        </Text>
-      ) : (
-        <Text style={styles.noteText}>
-          这些是聊天里你自己说的事，不是量表分数，也不用来给你打分。不想要的那条，上面可以直接删。
-        </Text>
-      )}
+      <Text style={styles.noteText}>
+        这些是聊天里你自己说的事，不是量表分数，也不用来给你打分。不想要的那条，上面可以直接删。
+      </Text>
     </View>
   );
 }
 
 type RecordRowProps = {
-  accent: 'behavior' | 'belief';
   label: string;
   body: string | null;
   when: string;
@@ -294,7 +246,6 @@ type RecordRowProps = {
 };
 
 function RecordRow({
-  accent,
   label,
   body,
   when,
@@ -305,12 +256,7 @@ function RecordRow({
   onConfirm,
 }: RecordRowProps) {
   return (
-    <View
-      style={[
-        styles.recordRow,
-        accent === 'behavior' ? styles.recordRowBehavior : styles.recordRowBelief,
-      ]}
-    >
+    <View style={styles.recordRow}>
       <View style={styles.beliefHead}>
         <Text style={styles.rowLabel}>{label}</Text>
         <Text style={styles.rowTag}>{when}</Text>
@@ -382,20 +328,8 @@ function windowDays(summary: FearSummary): number {
   return Math.round((end - start) / (24 * 60 * 60 * 1000));
 }
 
-/**
- * 用一句话说明「最近提到过什么」，但不报次数。
- *
- * 大号「5 次」读起来像审计：本来只是记录，患者会当成「我又多测了」的证据。
- * 所以这里只说有哪几类事，次数留在医生视图和原始记录里。
- */
-function mentionSentence(summary: FearSummary): string {
-  const kinds = BEHAVIOR_ORDER.filter(
-    (kind) => (summary.behaviorCounts[kind] ?? 0) > 0,
-  ).map(behaviorLabel);
-  if (kinds.length === 0) {
-    return `最近 ${windowDays(summary)} 天，你在聊天里提到过一些和担心低血糖有关的事。`;
-  }
-  return `最近 ${windowDays(summary)} 天，你在聊天里提到过${kinds.join('、')}。`;
+function formatRate(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
 }
 
 function formatWhen(value: string): string {
@@ -422,19 +356,12 @@ const styles = StyleSheet.create({
     marginBottom: spacing.md,
     padding: spacing.md,
   },
-  kickerPill: {
-    alignSelf: 'flex-start',
-    backgroundColor: colors.primarySoft,
-    borderRadius: radii.pill,
-    marginBottom: spacing.xs,
-    paddingHorizontal: spacing.xs,
-    paddingVertical: 3,
-  },
   kicker: {
-    color: colors.primaryPressed,
+    color: colors.muted,
     fontFamily: typefaces.sansMedium,
-    fontSize: 11,
-    letterSpacing: 0.8,
+    fontSize: 12,
+    letterSpacing: 1,
+    marginBottom: spacing.xxs,
   },
   title: {
     color: colors.ink,
@@ -442,24 +369,12 @@ const styles = StyleSheet.create({
     fontSize: 18,
     marginBottom: spacing.xs,
   },
-  sectionHead: {
-    alignItems: 'center',
-    flexDirection: 'row',
-    gap: spacing.xs,
-    marginBottom: spacing.xs,
-    marginTop: spacing.md,
-  },
-  sectionBar: {
-    borderRadius: radii.pill,
-    height: 14,
-    width: 3,
-  },
-  sectionBarBelief: { backgroundColor: '#E0A43C' },
-  sectionBarRecords: { backgroundColor: colors.primary },
   subtitle: {
     color: colors.ink,
     fontFamily: typefaces.sansMedium,
     fontSize: 14,
+    marginBottom: spacing.xs,
+    marginTop: spacing.sm,
   },
   description: {
     color: colors.muted,
@@ -484,26 +399,13 @@ const styles = StyleSheet.create({
     fontSize: 14,
     lineHeight: 20,
   },
-  chips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: spacing.xs,
-    marginTop: spacing.xxs,
-  },
-  chip: {
+  row: {
     alignItems: 'center',
-    backgroundColor: colors.primarySoft,
-    borderRadius: radii.sm,
+    borderBottomColor: colors.line,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexDirection: 'row',
-    gap: 6,
-    paddingHorizontal: spacing.sm,
+    justifyContent: 'space-between',
     paddingVertical: spacing.xs,
-  },
-  rowDot: {
-    backgroundColor: colors.primary,
-    borderRadius: radii.pill,
-    height: 6,
-    width: 6,
   },
   rowLabel: {
     color: colors.ink,
@@ -511,50 +413,38 @@ const styles = StyleSheet.create({
     fontFamily: typefaces.sans,
     fontSize: 15,
   },
-  sectionAction: {
-    color: colors.muted,
-    fontFamily: typefaces.sans,
-    fontSize: 12,
+  rowValue: {
+    color: colors.ink,
+    fontFamily: typefaces.sansMedium,
+    fontSize: 15,
   },
   rowTag: {
     color: colors.muted,
     fontFamily: typefaces.sans,
     fontSize: 12,
   },
+  metaText: {
+    color: colors.muted,
+    fontFamily: typefaces.sans,
+    fontSize: 13,
+    lineHeight: 19,
+    marginTop: spacing.xs,
+  },
   beliefBlock: {
-    backgroundColor: '#FBF4E8',
-    borderRadius: radii.md,
-    marginTop: spacing.sm,
-    padding: spacing.sm,
+    marginTop: spacing.xs,
   },
   recordsBlock: {
-    borderTopColor: colors.line,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    marginTop: spacing.sm,
+    marginTop: spacing.xs,
   },
   beliefRow: {
-    borderBottomColor: 'rgba(224, 164, 60, 0.24)',
+    borderBottomColor: colors.line,
     borderBottomWidth: StyleSheet.hairlineWidth,
     paddingVertical: spacing.xs,
   },
   recordRow: {
-    borderRadius: radii.sm,
-    borderWidth: 1,
-    marginTop: spacing.xs,
-    paddingHorizontal: spacing.sm,
+    borderBottomColor: colors.line,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     paddingVertical: spacing.xs,
-  },
-  recordRowBehavior: {
-    backgroundColor: colors.paper,
-    borderColor: '#CBEAE2',
-    borderLeftColor: colors.primary,
-    borderLeftWidth: 3,
-  },
-  recordRowBelief: {
-    backgroundColor: '#FBF4E8',
-    borderColor: '#F0DCBC',
-    borderLeftColor: '#E0A43C',
-    borderLeftWidth: 3,
   },
   beliefHead: {
     alignItems: 'center',

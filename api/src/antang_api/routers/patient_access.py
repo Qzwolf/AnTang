@@ -8,22 +8,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.database import get_session
-from antang_api.behavioral import BEHAVIOR_KIND_LABELS, read_behavior_logs
 from antang_api.health_profile.wearable_dashboard import read_wearable_dashboard
+from antang_api.java_business import java_business_call
 from antang_api.models import PatientAccessAudit, PatientAccessGrant, User, UserRole
 from antang_api.patient_access import (
     check_patient_access,
     get_clinician_user,
     get_patient_user,
 )
-from antang_api.psychosocial import read_latest_assessment_row
-from antang_api.psychosocial.report import clinician_assessment_response
 from antang_api.routers.health_profile import read_health_profile
 from antang_api.schemas.auth import UserResponse
 from antang_api.schemas.health_profile import (
-    ClinicianBehaviorLogResponse,
-    ClinicianBehaviorLogsResponse,
-    ClinicianPsychosocialResponse,
     HealthProfileResponse,
     WearableDashboardResponse,
 )
@@ -34,6 +29,7 @@ from antang_api.schemas.patient_access import (
     PatientsResponse,
     ResolveClinicianRequest,
 )
+from antang_api.settings import settings
 
 router = APIRouter(prefix="/api/v1", tags=["patient-access"])
 Patient = Annotated[User, Depends(get_patient_user)]
@@ -57,6 +53,13 @@ def grant_response(grant: PatientAccessGrant, clinician: User) -> GrantResponse:
 async def resolve_clinician(
     request: ResolveClinicianRequest, user: Patient, session: Database
 ) -> UserResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "grants/resolve", UserResponse, actor_id=user.id,
+            body={"normalized": request.username.casefold()}, fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
     clinician = await session.scalar(
         select(User).where(
             User.username_normalized == request.username.casefold(),
@@ -71,6 +74,12 @@ async def resolve_clinician(
 
 @router.get("/patient-access-grants", response_model=GrantsResponse)
 async def list_grants(user: Patient, session: Database) -> GrantsResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", "grants", GrantsResponse, actor_id=user.id, fallback_on_unavailable=True
+        )
+        if result is not None:
+            return result
     rows = (
         await session.execute(
             select(PatientAccessGrant, User)
@@ -90,6 +99,13 @@ async def list_grants(user: Patient, session: Database) -> GrantsResponse:
 async def create_grant(
     request: GrantRequest, user: Patient, session: Database
 ) -> GrantResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "grants", GrantResponse, actor_id=user.id,
+            body=request.model_dump(mode="json"),
+        )
+        assert result is not None
+        return result
     # 与维护者角色变更共享账户行锁，避免生成角色变更之前的遗留授权。
     accounts = list(
         await session.scalars(
@@ -139,6 +155,9 @@ async def create_grant(
 
 @router.delete("/patient-access-grants/{grant_id}", status_code=204)
 async def revoke_grant(grant_id: UUID, user: Patient, session: Database) -> Response:
+    if settings.java_business_enabled:
+        await java_business_call("DELETE", f"grants/{grant_id}", actor_id=user.id)
+        return Response(status_code=204)
     grant = await session.scalar(
         select(PatientAccessGrant)
         .where(
@@ -171,6 +190,15 @@ async def list_patients(
     after: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
 ) -> PatientsResponse:
+    if settings.java_business_enabled:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = str(after)
+        result = await java_business_call(
+            "GET", "patients", PatientsResponse, actor_id=user.id, params=params
+        )
+        assert result is not None
+        return result
     query = (
         select(User)
         .join(PatientAccessGrant, PatientAccessGrant.patient_id == User.id)
@@ -208,30 +236,6 @@ async def patient_profile(
 
 
 @router.get(
-    "/patients/{patient_id}/psychosocial-assessment",
-    response_model=ClinicianPsychosocialResponse | None,
-)
-async def patient_assessment(
-    patient_id: UUID, user: Clinician, session: Database, response: Response
-) -> ClinicianPsychosocialResponse | None:
-    """医护端读量表结果：分数、两个分量表、意识水平与象限。
-
-    患者端拿不到这些数字（`/health-profile/psychosocial-assessment` 只回
-    每周联系次数），所以这里必须走授权校验：没有明确授权的医护拿不到。
-    """
-
-    response.headers["Cache-Control"] = "no-store"
-    await check_patient_access(
-        session, clinician=user, patient_id=patient_id, resource="health_profile"
-    )
-    row = await read_latest_assessment_row(session, patient_id)
-    await session.commit()
-    if row is None:
-        return None
-    return clinician_assessment_response(row)
-
-
-@router.get(
     "/patients/{patient_id}/wearable-dashboard",
     response_model=WearableDashboardResponse,
 )
@@ -245,46 +249,3 @@ async def patient_dashboard(
     result = await read_wearable_dashboard(session, user_id=patient_id)
     await session.commit()
     return result
-
-
-@router.get(
-    "/patients/{patient_id}/behavior-logs",
-    response_model=ClinicianBehaviorLogsResponse,
-)
-async def patient_behavior_logs(
-    patient_id: UUID,
-    user: Clinician,
-    session: Database,
-    response: Response,
-    days: Annotated[int, Query(ge=1, le=365)] = 90,
-) -> ClinicianBehaviorLogsResponse:
-    """医护端读行为记录：包含患者已经删掉的那些，并标出「患者已删除」。
-
-    患者删一条只是让它从自己的界面上消失（软删除），医护端这一份不跟着消失——
-    「自行调药」这类事如果患者单方面就能抹掉，复诊核对就失去了依据。
-    医护只能读：这里没有删除入口，也不能替患者改。
-    """
-
-    response.headers["Cache-Control"] = "no-store"
-    await check_patient_access(
-        session, clinician=user, patient_id=patient_id, resource="health_profile"
-    )
-    rows = await read_behavior_logs(
-        session, user_id=patient_id, days=days, include_deleted=True
-    )
-    await session.commit()
-    return ClinicianBehaviorLogsResponse(
-        days=days,
-        items=[
-            ClinicianBehaviorLogResponse(
-                id=row.id,
-                kind=row.kind,
-                label=BEHAVIOR_KIND_LABELS.get(row.kind, row.kind),
-                count=row.count,
-                note=row.note,
-                occurred_at=row.occurred_at,
-                deleted_by_patient=row.deleted_at is not None,
-            )
-            for row in rows
-        ],
-    )

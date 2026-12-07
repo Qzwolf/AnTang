@@ -601,31 +601,10 @@ class PsychosocialInstrumentResponse(BaseModel):
 
 
 class PsychosocialProfileResponse(BaseModel):
-    """服务器给 App 看的档位；不返回量表原始题目与逐题答案。
-
-    这些分数**不再展示**在 App 上，医护端另有 `ClinicianPsychosocialResponse`。
-    但 `26102301` 及更早的安装包在解析时要求它们存在（缺一个就报「必须是非负
-    整数」，整个沟通方式与行为记录卡片都打不开），所以在旧包淘汰之前仍然返回，
-    只是没有界面渲染。等宽容解析的包换掉旧包之后，删掉这几行即可。
-    """
+    """服务器给 App 看的档位；不返回量表原始题目与逐题答案。"""
 
     assessed_at: datetime
     instrument: str
-    fear_percent: int
-    fear_high: bool
-    gold_score: int | None
-    awareness: str
-    quadrant: str
-    weekly_contact_limit: int
-
-
-class ClinicianPsychosocialResponse(BaseModel):
-    """医护端的心理健康档位：两个分量表、综合分、意识水平与象限都在这里。"""
-
-    assessed_at: datetime
-    instrument: str
-    fear_behavior_percent: int
-    fear_worry_percent: int
     fear_percent: int
     fear_high: bool
     gold_score: int | None
@@ -666,27 +645,6 @@ class BehaviorLogResponse(BaseModel):
     count: int
     note: str | None
     occurred_at: datetime
-
-
-class ClinicianBehaviorLogResponse(BaseModel):
-    """医护端看到的一条行为记录。
-
-    与患者端两点差别：① 包含患者删掉的记录，并标出 `deleted_by_patient`；
-    ② 不提供删除入口——医护只能读，不能替患者抹掉。
-    """
-
-    id: UUID
-    kind: str
-    label: str
-    count: int
-    note: str | None
-    occurred_at: datetime
-    deleted_by_patient: bool
-
-
-class ClinicianBehaviorLogsResponse(BaseModel):
-    days: int
-    items: list[ClinicianBehaviorLogResponse]
 
 
 class BeliefEventResponse(BaseModel):

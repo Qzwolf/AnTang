@@ -19,6 +19,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from antang_api.database import get_session
+from antang_api.java_business import JavaSessionChange, java_business_call
+from antang_api.login_events import enqueue_login_event
+from antang_api.login_state import cache_login_state, cached_login_state, login_retry_after
 from antang_api.models import (
     CarePlan,
     LoginSession,
@@ -96,6 +99,19 @@ def token_pair(
     )
 
 
+async def java_account_change(path: str, body: dict[str, object]) -> JavaSessionChange:
+    result = await java_business_call("POST", f"accounts/{path}", JavaSessionChange, body=body)
+    assert result is not None
+    await cache_login_state(active=result.active_session_id, revoked=result.revoked_session_id)
+    return result
+
+
+def java_auth_response(change: JavaSessionChange) -> AuthResponse:
+    if change.tokens is None or change.user is None:
+        raise HTTPException(503, "业务服务暂时不可用，请稍后重试")
+    return AuthResponse(user=change.user, **change.tokens.model_dump())
+
+
 @dataclass(frozen=True, slots=True)
 class AuthenticatedSession:
     user: User
@@ -115,6 +131,10 @@ async def get_authenticated_session(
     try:
         user_id, login_session_id = decode_access_token(credentials.credentials)
     except InvalidTokenError:
+        raise unauthorized()
+
+    cached_state = await cached_login_state(login_session_id)
+    if cached_state == "revoked":
         raise unauthorized()
 
     row = (
@@ -140,6 +160,8 @@ async def get_authenticated_session(
     ):
         raise unauthorized()
 
+    if cached_state == "missing":
+        await cache_login_state(active=login_session.id)
     return AuthenticatedSession(user=user, login_session=login_session)
 
 
@@ -167,7 +189,6 @@ async def user_response(user: User, session: AsyncSession) -> UserResponse:
         role=user.role,
         full_name=user.full_name,
         application_status=application_status,
-        created_at=user.created_at,
     )
 
 
@@ -182,6 +203,13 @@ async def register(
 ) -> AuthResponse:
     """注册用户，并为新用户创建第一次登录所需的凭证。"""
 
+    if settings.java_business_enabled:
+        return java_auth_response(
+            await java_account_change(
+                "register",
+                {**request.model_dump(), "normalized": request.username.casefold()},
+            )
+        )
     now = datetime.now(timezone.utc)
 
     user = User(
@@ -224,6 +252,7 @@ async def register(
 
         refresh_token, login_session = new_login_session(user.id, now)
         session.add(login_session)
+        enqueue_login_event(session, "registered", now)
 
         # 提交事务
         await session.commit()
@@ -234,6 +263,7 @@ async def register(
             detail="注册信息与已有记录冲突",
         ) from error
 
+    await cache_login_state(active=login_session.id)
     tokens = token_pair(user.id, login_session.id, refresh_token)
 
     return AuthResponse(
@@ -245,8 +275,24 @@ async def register(
 @router.post("/login", response_model=AuthResponse)
 async def login(
     request: LoginRequest,
+    http_request: Request,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> AuthResponse:
+    retry_after = await login_retry_after(
+        request.username, http_request.client.host if http_request.client else ""
+    )
+    if retry_after:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="登录尝试过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if settings.java_business_enabled:
+        return java_auth_response(
+            await java_account_change(
+                "login", {"normalized": request.username.casefold(), "password": request.password}
+            )
+        )
     user = await session.scalar(
         select(User).where(User.username_normalized == request.username.casefold())
     )
@@ -267,8 +313,10 @@ async def login(
     refresh_token, login_session = new_login_session(user.id, now)
 
     session.add(login_session)
+    enqueue_login_event(session, "signed_in", now)
     await session.commit()
 
+    await cache_login_state(active=login_session.id)
     tokens = token_pair(user.id, login_session.id, refresh_token)
 
     return AuthResponse(
@@ -284,6 +332,11 @@ async def refresh(
 ) -> TokenPair:
     """用refresh token换取新的access token和refresh token。旧的refresh token会被废弃。"""
 
+    if settings.java_business_enabled:
+        result = await java_account_change("refresh", request.model_dump())
+        if result.tokens is None:
+            raise HTTPException(503, "业务服务暂时不可用，请稍后重试")
+        return result.tokens
     now = datetime.now(timezone.utc)
     token_hash = hash_refresh_token(request.refresh_token)
 
@@ -316,7 +369,9 @@ async def refresh(
     )
     old_session.replaced_by_session_id = login_session.id
     old_session.revoked_at = now
+    enqueue_login_event(session, "refreshed", now)
     await session.commit()
+    await cache_login_state(active=login_session.id, revoked=old_session.id)
 
     return token_pair(user.id, login_session.id, refresh_token)
 
@@ -326,6 +381,9 @@ async def logout(
     request: LogoutRequest,
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> Response:
+    if settings.java_business_enabled:
+        await java_account_change("logout", request.model_dump())
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
     token_hash = hash_refresh_token(request.refresh_token)
 
     login_session_id = await session.scalar(
@@ -348,7 +406,9 @@ async def logout(
 
         session_ids.append(login_session.id)
         if login_session.replaced_by_session_id is None:
-            login_session.revoked_at = login_session.revoked_at or now
+            if login_session.revoked_at is None:
+                login_session.revoked_at = now
+                enqueue_login_event(session, "signed_out", now)
             break
         login_session_id = login_session.replaced_by_session_id
 
@@ -391,6 +451,7 @@ async def logout(
         installation.disabled_reason = "logout"
     await session.commit()
 
+    await cache_login_state(revoked=login_session_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -399,6 +460,12 @@ async def me(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> UserResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", f"accounts/{user.id}", UserResponse, fallback_on_unavailable=True
+        )
+        if result is not None:
+            return result
     return await user_response(user, session)
 
 
@@ -408,6 +475,12 @@ async def update_account_name(
     user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> UserResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "PATCH", f"accounts/{user.id}", UserResponse, body=request.model_dump()
+        )
+        assert result is not None
+        return result
     user.full_name = request.full_name
     session.add(
         PatientAccessAudit(

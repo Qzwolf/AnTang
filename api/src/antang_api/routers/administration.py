@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from antang_api.database import get_session
+from antang_api.java_business import java_business_call
 from antang_api.models import (
     ApplicationStatus,
     ClinicianApplication,
@@ -37,6 +38,7 @@ from antang_api.schemas.administration import (
 )
 from antang_api.schemas.auth import UsernameRequest, UserResponse
 from antang_api.schemas.patient_access import PatientsResponse
+from antang_api.settings import settings
 from antang_api.security import hash_password
 
 router = APIRouter(prefix="/api/v1", tags=["clinician-management"])
@@ -64,6 +66,13 @@ def application_response(
 async def own_application(
     user: Annotated[User, Depends(get_current_user)], session: Database
 ) -> OwnApplicationResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", "administration/applications/me", OwnApplicationResponse, actor_id=user.id,
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
     application = await session.scalar(
         select(ClinicianApplication)
         .where(ClinicianApplication.user_id == user.id)
@@ -85,6 +94,13 @@ async def own_application(
 async def submit_application(
     request: ClinicianApplicationRequest, user: Patient, session: Database
 ) -> ClinicianApplicationResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "administration/applications", ClinicianApplicationResponse,
+            actor_id=user.id, body=request.model_dump(),
+        )
+        assert result is not None
+        return result
     await session.refresh(user, with_for_update=True)
     if not user.is_active or user.role != UserRole.PATIENT:
         raise HTTPException(403, "当前账号不能提交医护申请")
@@ -110,6 +126,13 @@ async def submit_application(
 
 @router.get("/admin/overview", response_model=OverviewResponse)
 async def overview(user: Developer, session: Database) -> OverviewResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", "administration/overview", OverviewResponse, actor_id=user.id,
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
     pending = (
         select(func.count(ClinicianApplication.id))
         .join(User, User.id == ClinicianApplication.user_id)
@@ -149,6 +172,16 @@ async def applications(
     after: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
 ) -> ApplicationsResponse:
+    if settings.java_business_enabled:
+        params: dict[str, str | int] = {"status": status.value, "limit": limit}
+        if after is not None:
+            params["after"] = str(after)
+        result = await java_business_call(
+            "GET", "administration/applications", ApplicationsResponse,
+            actor_id=user.id, params=params, fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
     query = (
         select(ClinicianApplication, User)
         .join(User, User.id == ClinicianApplication.user_id)
@@ -176,6 +209,13 @@ async def review(
 ) -> ClinicianApplicationResponse:
     if request.decision == "reject" and not request.reason:
         raise HTTPException(422, "拒绝申请须填写原因")
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", f"administration/applications/{application_id}/review",
+            ClinicianApplicationResponse, actor_id=user.id, body=request.model_dump(),
+        )
+        assert result is not None
+        return result
     application = await session.get(ClinicianApplication, application_id)
     if application is None:
         raise HTTPException(404, "申请不存在")
@@ -228,6 +268,16 @@ async def clinicians(
     after: UUID | None = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 30,
 ) -> PatientsResponse:
+    if settings.java_business_enabled:
+        params: dict[str, str | int] = {"limit": limit}
+        if after is not None:
+            params["after"] = str(after)
+        result = await java_business_call(
+            "GET", "administration/clinicians", PatientsResponse,
+            actor_id=user.id, params=params, fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
     query = select(User).where(User.role == UserRole.CLINICIAN)
     if after is not None:
         query = query.where(User.id > after)
@@ -242,6 +292,13 @@ async def clinicians(
 async def create_clinician(
     request: CreateClinicianRequest, user: Developer, session: Database
 ) -> UserResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "administration/clinicians", UserResponse, actor_id=user.id,
+            body={**request.model_dump(), "normalized": request.username.casefold()},
+        )
+        assert result is not None
+        return result
     clinician = User(
         username=request.username,
         username_normalized=request.username.casefold(),
@@ -276,6 +333,13 @@ async def create_clinician(
 async def assign_clinician(
     request: UsernameRequest, user: Developer, session: Database
 ) -> UserResponse:
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "administration/clinicians/assign", UserResponse, actor_id=user.id,
+            body={"normalized": request.username.casefold()},
+        )
+        assert result is not None
+        return result
     target = await session.scalar(
         select(User)
         .where(User.username_normalized == request.username.casefold())

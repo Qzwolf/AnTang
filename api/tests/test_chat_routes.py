@@ -85,6 +85,36 @@ def auth_headers(auth: dict[str, Any]) -> dict[str, str]:
     return {"Authorization": f"Bearer {auth['access_token']}"}
 
 
+async def test_run_progress_requires_owner_and_prefers_persisted_terminal_status(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = await register(client, "progress")
+    other = await register(client, "other")
+    prepared = await prepare_chat_run(
+        db_session, UUID(owner["user"]["id"]), uuid4(), "模拟对话"
+    )
+    phase = AsyncMock(return_value="thinking")
+    monkeypatch.setattr("antang_api.routers.chat.chat_phase", phase)
+    path = f"/api/v1/chat/runs/{prepared.run_id}/progress"
+
+    assert (await client.get(path, headers=auth_headers(other))).status_code == 404
+    active = await client.get(path, headers=auth_headers(owner))
+    assert active.json() == {
+        "run_id": str(prepared.run_id),
+        "status": "running",
+        "phase": "thinking",
+    }
+    run = await db_session.get(AgentRun, prepared.run_id)
+    assert run is not None
+    run.status = AgentRunStatus.FAILED
+    await db_session.commit()
+
+    terminal = await client.get(path, headers=auth_headers(owner))
+    assert terminal.json()["status"] == "failed"
+    assert terminal.json()["phase"] is None
+    phase.assert_awaited_once_with(prepared.run_id)
+
+
 async def test_send_message_requires_authentication(client: AsyncClient) -> None:
     response = await client.post(
         "/api/v1/chat/messages",

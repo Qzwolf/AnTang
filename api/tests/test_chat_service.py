@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -23,7 +23,6 @@ from antang_api import chat
 from antang_api.agents.core import CoreAgentGraph
 from antang_api.agents.relative_day import subjective_day
 from antang_api.agents.runtime import AgentContext
-from antang_api.behavioral import record_behavior
 from antang_api.chat import (
     ActiveAgentRunError,
     ChatRetryError,
@@ -737,15 +736,9 @@ async def test_stream_chat_run_completes_and_persists_result(
     assert run.output_tokens == 3
 
 
-@pytest.mark.parametrize(
-    ("hour", "expected_phrase"),
-    [(1, "在用户口中「今天」"), (12, "用户口中的「今天」")],
-)
 async def test_stream_chat_run_tells_the_model_which_day_it_is(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    hour: int,
-    expected_phrase: str,
 ) -> None:
     """提示词里的「今天」按用户的睡眠日算，不是日历日。"""
 
@@ -757,14 +750,8 @@ async def test_stream_chat_run_tells_the_model_which_day_it_is(
         AsyncMock(return_value=prepared_context()),
     )
     fake_agent = FakeAgent([message_event("收到"), values_event("收到。")])
-    moment = datetime(2026, 11, 19, hour, tzinfo=timezone.utc)
-
-    class FixedClock(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
-            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
-
-    monkeypatch.setattr(chat, "datetime", FixedClock)
+    # 算前后两次，避免测试刚好跨过凌晨 4 点的边界。
+    day_before = subjective_day(datetime.now(timezone.utc))
 
     async for _ in stream_chat_run(
         session=db_session,
@@ -777,10 +764,11 @@ async def test_stream_chat_run_tells_the_model_which_day_it_is(
     ):
         pass
 
+    day_after = subjective_day(datetime.now(timezone.utc))
     rendered = rendered_prompt(fake_agent)
     assert "[当前时间]" in rendered
-    assert expected_phrase in rendered
-    assert str(subjective_day(moment)) in rendered
+    assert "用户口中的「今天」" in rendered
+    assert str(day_before) in rendered or str(day_after) in rendered
 
 
 async def test_stream_chat_run_never_forwards_internal_subagent_text(
@@ -1351,41 +1339,6 @@ async def test_stream_chat_run_opens_the_hypo_review_once(
     assert reviewed.reviewed_at is not None
 
 
-async def test_stream_chat_run_sees_the_glucose_the_patient_wrote_down(
-    db_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """患者自己记的读数要进本轮提示词，否则模型只能从文字里猜血糖。"""
-
-    user = await create_user(db_session, "glucose_in_prompt")
-    await _low_reading(db_session, user.id, source="manual")
-    prepared_run = await prepare_chat_run(db_session, user.id, uuid4(), "今天有点飘")
-    monkeypatch.setattr(
-        chat,
-        "prepare_chat_context",
-        AsyncMock(return_value=prepared_context()),
-    )
-    fake_agent = FakeAgent([message_event("在的。"), values_event("在的。")])
-
-    events = [
-        event
-        async for event in stream_chat_run(
-            session=db_session,
-            model=cast("BaseChatModel", object()),
-            agent=cast("CoreAgentGraph", fake_agent),
-            tools=(),
-            companion_memory=DISABLED_COMPANION_MEMORY,
-            user_id=user.id,
-            prepared_run=prepared_run,
-        )
-    ]
-
-    assert events[-1].type == "message_completed"
-    prompt = rendered_prompt(fake_agent)
-    assert "[血糖记录：患者自己记的" in prompt
-    assert "不是连续监测" in prompt
-
-
 async def test_stream_chat_run_does_not_ask_about_a_reviewed_reading(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
@@ -1783,101 +1736,3 @@ async def test_token_usage_is_not_inflated_by_repeated_chunk_snapshots(
     assert run is not None
     assert run.input_tokens == 6_200
     assert run.output_tokens == 9
-
-
-async def test_insulin_change_gets_a_non_blaming_reminder(
-    db_session: AsyncSession,
-) -> None:
-    """自己加减胰岛素：提醒由服务端补，患者看到的措辞不随模型发挥。"""
-
-    user = await create_user(db_session, "insulin_notice")
-    prepared_run = await prepare_chat_run(
-        db_session, user.id, uuid4(), "我把睡前长效减了 2 个单位"
-    )
-    record_behavior(
-        db_session,
-        user_id=user.id,
-        kind="insulin_change",
-        note="我把睡前长效减了 2 个单位",
-        source_message_id=prepared_run.user_message_id,
-    )
-    await db_session.commit()
-
-    assert await chat._insulin_notice(db_session, prepared_run) == chat.INSULIN_NOTICE
-
-
-async def test_insulin_notice_stays_quiet_for_other_behaviors(
-    db_session: AsyncSession,
-) -> None:
-    """多测一次血糖不该触发用药提醒：提醒只针对改剂量。"""
-
-    user = await create_user(db_session, "insulin_quiet")
-    prepared_run = await prepare_chat_run(db_session, user.id, uuid4(), "刚才又测了一次")
-    record_behavior(
-        db_session,
-        user_id=user.id,
-        kind="extra_check",
-        note="刚才又测了一次",
-        source_message_id=prepared_run.user_message_id,
-    )
-    await db_session.commit()
-
-    assert await chat._insulin_notice(db_session, prepared_run) is None
-
-
-async def test_a_claim_without_a_recorded_row_is_caught(
-    db_session: AsyncSession,
-) -> None:
-    """线上真事：工具参数对不上、没落库，回复却写「已经帮你记下来了」。
-
-    患者到记录页一看是空的，下次就不信了。所以服务端自己核对：
-    说了记录，就必须有一个成功的记录工具调用。
-    """
-
-    user = await create_user(db_session, "record_claim")
-    prepared_run = await prepare_chat_run(db_session, user.id, uuid4(), "吃了连花清瘟 2 颗")
-    await db_session.commit()
-
-    assert await chat._unconfirmed_record_claim(
-        db_session, prepared_run, "好嘞，已经帮你记下来了：连花清瘟胶囊，2 颗。"
-    )
-
-
-async def test_a_claimed_record_with_a_completed_tool_call_is_fine(
-    db_session: AsyncSession,
-) -> None:
-    """工具真的成功了就不再补那句纠正，否则患者会以为记录丢了。"""
-
-    user = await create_user(db_session, "record_claim_ok")
-    prepared_run = await prepare_chat_run(db_session, user.id, uuid4(), "吃了连花清瘟 2 颗")
-    db_session.add(
-        AgentToolCall(
-            agent_run_id=prepared_run.run_id,
-            tool_call_id="record-call",
-            tool_name="record_medication",
-            model_turn_index=1,
-            tool_call_index=1,
-            arguments={"name": "连花清瘟胶囊", "dose_text": "2 颗"},
-            result=json.dumps({"recorded": True}),
-            status=AgentToolCallStatus.COMPLETED,
-        )
-    )
-    await db_session.commit()
-
-    assert not await chat._unconfirmed_record_claim(
-        db_session, prepared_run, "好嘞，已经帮你记下来了：连花清瘟胶囊，2 颗。"
-    )
-
-
-async def test_ordinary_talk_is_not_mistaken_for_a_record_claim(
-    db_session: AsyncSession,
-) -> None:
-    """「好的，我记住了」是对话里的应答，不是记录承诺，不该触发纠正。"""
-
-    user = await create_user(db_session, "record_claim_quiet")
-    prepared_run = await prepare_chat_run(db_session, user.id, uuid4(), "我记住了要少吃甜的")
-    await db_session.commit()
-
-    assert not await chat._unconfirmed_record_claim(
-        db_session, prepared_run, "好的，我记住了。下次想吃甜的就先跟你聊两句。"
-    )

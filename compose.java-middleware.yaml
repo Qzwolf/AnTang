@@ -1,0 +1,75 @@
+# Local Java middleware. The App and Python API keep their existing addresses.
+services:
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:56379:6379"
+    volumes:
+      - login_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: antang_login_metrics
+      MYSQL_USER: antang_metrics
+      MYSQL_PASSWORD: ${JAVA_LOGIN_MYSQL_PASSWORD:?Set JAVA_LOGIN_MYSQL_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${JAVA_LOGIN_MYSQL_ROOT_PASSWORD:?Set JAVA_LOGIN_MYSQL_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:53306:3306"
+    volumes:
+      - login_mysql:/var/lib/mysql
+      - ./java-api/local/login-metrics.sql:/docker-entrypoint-initdb.d/01-login-metrics.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h 127.0.0.1 -u $$MYSQL_USER $$MYSQL_DATABASE -e 'SELECT 1 FROM daily_login_counts LIMIT 1'"]
+      interval: 5s
+      timeout: 4s
+      retries: 30
+
+  namesrv:
+    image: apache/rocketmq:5.3.4
+    command: ["sh", "mqnamesrv"]
+    environment:
+      JAVA_OPT_EXT: "-Xms128m -Xmx256m -Xmn64m"
+    ports:
+      - "127.0.0.1:9876:9876"
+
+  broker-store-init:
+    image: apache/rocketmq:5.3.4
+    user: "0:0"
+    entrypoint: ["sh", "-c"]
+    command: ["chown rocketmq /home/rocketmq/store"]
+    volumes:
+      - login_broker:/home/rocketmq/store
+
+  broker:
+    image: apache/rocketmq:5.3.4
+    command: ["sh", "mqbroker", "-c", "/home/rocketmq/broker.conf"]
+    environment:
+      NAMESRV_ADDR: namesrv:9876
+      JAVA_OPT_EXT: "-Xms256m -Xmx512m -Xmn128m"
+    depends_on:
+      namesrv:
+        condition: service_started
+      broker-store-init:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:10911:10911"
+    volumes:
+      - login_broker:/home/rocketmq/store
+      - ./java-api/local/rocketmq-broker.conf:/home/rocketmq/broker.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/10911'"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  login_redis:
+  login_mysql:
+  login_broker:

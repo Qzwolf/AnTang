@@ -1,6 +1,6 @@
 # 安糖心语
 
-面向 1 型糖尿病用户的长期陪伴 App，关注低血糖恐惧。Android 使用 Expo / React Native，后端使用 FastAPI、PostgreSQL 和 LangGraph。
+面向 1 型糖尿病用户的长期陪伴 App，关注低血糖恐惧。Android 使用 Expo / React Native，后端使用 FastAPI、PostgreSQL 和 LangGraph，血糖记录支持通过 Spring Boot 服务处理。
 
 ## 第一次参与开发
 
@@ -35,7 +35,8 @@ npm run dev
 | --- | --- | --- |
 | 手机端 | `bash scripts/check mobile` | Node.js 24 |
 | 后端 | `bash scripts/check api` | uv、Python 3.12、独立测试 PostgreSQL（本地 Docker 或 `ANTANG_CHECK_DATABASE_URL`） |
-| 两边都有 | `bash scripts/check all` | 上面两套环境 |
+| Java 业务服务 | `bash scripts/check java` | JDK 17 或更高版本、Maven |
+| 手机端与 Python API | `bash scripts/check all` | Node.js 24、uv、Python 3.12、测试 PostgreSQL |
 
 脚本安装锁定依赖，再执行检查和测试。后端自动检查使用临时数据库，不需要模型密钥，不会连接团队的业务数据库。
 
@@ -60,6 +61,7 @@ PR 写清楚“解决什么问题、怎么验证、有没有迁移或配置变�
 | --- | --- |
 | `apps/mobile/` | Android App 与移动端测试 |
 | `api/` | 后端、数据库迁移与后端测试 |
+| `java-api/` | Spring Boot 账号、医护审批、患者授权和血糖服务，以及 Redis 与 RocketMQ 联调，[本地启动说明](java-api/README.md) |
 | `scripts/` | 团队共用的检查和出包入口 |
 | `.github/workflows/` | GitHub 自动检查配置 |
 | `docs/` | 开发与维护说明 |

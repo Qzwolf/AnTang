@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import jwt
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from antang_api.models import (
     CarePlan,
     CarePlanStatus,
+    LoginEventOutbox,
     LoginSession,
     Message,
     MessageRole,
@@ -39,6 +41,54 @@ def unique_username(prefix: str) -> str:
     """每个测试生成独立用户名，避免测试之间相互影响。"""
 
     return f"{prefix}_{uuid4().hex[:12]}"
+
+
+async def test_login_outbox_matches_successful_session_changes(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = datetime.now(timezone.utc)
+    monkeypatch.setattr(settings, "java_login_events_enabled", True)
+    username = unique_username("outbox")
+    credentials = {"username": username, "password": "correct-password"}
+    result = await client.post(
+        "/api/v1/auth/register", json={**credentials, "consent_accepted": True}
+    )
+    assert result.status_code == 201
+    assert (
+        await client.post(
+            "/api/v1/auth/login", json={**credentials, "password": "wrong-password"}
+        )
+    ).status_code == 401
+    signed_in = await client.post("/api/v1/auth/login", json=credentials)
+    assert signed_in.status_code == 200
+    refreshed = await client.post(
+        "/api/v1/auth/refresh", json={"refresh_token": signed_in.json()["refresh_token"]}
+    )
+    assert refreshed.status_code == 200
+    logout = {"refresh_token": refreshed.json()["refresh_token"]}
+    for _ in range(2):
+        assert (await client.post("/api/v1/auth/logout", json=logout)).status_code == 204
+    kinds = await db_session.scalars(
+        select(LoginEventOutbox.kind)
+        .where(LoginEventOutbox.occurred_at >= start)
+        .order_by(LoginEventOutbox.occurred_at)
+    )
+    assert kinds.all() == ["registered", "signed_in", "refreshed", "signed_out"]
+
+
+async def test_login_rate_limit_returns_retry_after(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def limited(_username: str, _host: str) -> int:
+        return 7
+
+    monkeypatch.setattr("antang_api.routers.auth.login_retry_after", limited)
+    result = await client.post(
+        "/api/v1/auth/login",
+        json={"username": unique_username("limited"), "password": "correct-password"},
+    )
+    assert result.status_code == 429
+    assert result.headers["Retry-After"] == "7"
 
 
 async def test_register_login_and_duplicate_username(

@@ -14,11 +14,13 @@ from antang_api.database import get_session
 from antang_api.health_profile.wearable_dashboard import read_wearable_dashboard
 from antang_api.models import GlucoseReading, PatientAccessAudit, PatientAccessGrant, User, UserRole
 from antang_api.models.clinical_access import ClinicalAccessSession, ClinicalAccessSettings
+from antang_api.java_business import java_business_call
 from antang_api.patient_access import check_patient_access, get_researcher_user, require_role
+from antang_api.settings import settings
 from antang_api.routers.auth import AuthenticatedSession, get_authenticated_session
 from antang_api.routers.health_profile import read_health_profile
 from antang_api.schemas.auth import UserResponse
-from antang_api.schemas.clinical import ClinicalAccessStatus, ClinicalGlucose, ClinicalGlucosePage, ClinicalGlucoseSummary, ClinicalOverview, ClinicalPasswordRequest, ClinicalPatientPage, ClinicalScope, ClinicalUnlockRequest, ClinicalUnlockResponse, StudyEventResponse
+from antang_api.schemas.clinical import ClinicalAccessStatus, ClinicalGlucose, ClinicalGlucosePage, ClinicalGlucoseSummary, ClinicalOverview, ClinicalPasswordRequest, ClinicalPatientPage, ClinicalScope, ClinicalStudyEvents, ClinicalUnlockRequest, ClinicalUnlockResponse, StudyEventResponse
 from antang_api.schemas.glucose import GlucoseReadingResponse
 from antang_api.study import read_study
 from antang_api.models.study import StudyEvent, StudySubject
@@ -47,19 +49,41 @@ async def access_status(auth: Auth, session: Database, response: Response, unloc
     if auth.user.role not in (UserRole.CLINICIAN, UserRole.RESEARCHER):
         raise HTTPException(403, "请使用已审核的医护账号登录")
     response.headers["Cache-Control"] = "no-store"
-    settings = await session.get(ClinicalAccessSettings, 1)
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "POST", "clinical/access/status", ClinicalAccessStatus, actor_id=auth.user.id,
+            body={"session_id": str(auth.login_session.id), "unlock": unlock},
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            return result
+    configured = await session.get(ClinicalAccessSettings, 1)
     access = await clinical_session(session, auth, unlock) if auth.user.role == UserRole.CLINICIAN else None
-    return ClinicalAccessStatus(configured=settings is not None, unlocked=access is not None, expires_at=access.expires_at if access else None)
+    return ClinicalAccessStatus(configured=configured is not None, unlocked=access is not None, expires_at=access.expires_at if access else None)
 
 
 @router.put("/api/v1/admin/clinical-access-password", status_code=204)
 async def change_shared_password(payload: ClinicalPasswordRequest, session: Database, user: Annotated[User, Depends(get_researcher_user)]) -> Response:
+    if settings.java_business_enabled:
+        await java_business_call(
+            "POST", "clinical/access/rotate-password", actor_id=user.id, body=payload.model_dump(),
+        )
+        return Response(status_code=204, headers=PRIVATE_HEADERS)
     await rotate_clinical_password(session, user, payload.account_password, payload.new_password)
     return Response(status_code=204, headers=PRIVATE_HEADERS)
 
 
 @router.post("/api/v1/clinical/access/unlock")
 async def unlock_all(payload: ClinicalUnlockRequest, auth: Auth, session: Database, response: Response) -> ClinicalUnlockResponse:
+    if settings.java_business_enabled:
+        require_role(auth.user, UserRole.CLINICIAN)
+        result = await java_business_call(
+            "POST", "clinical/access/unlock", ClinicalUnlockResponse, actor_id=auth.user.id,
+            body={"session_id": str(auth.login_session.id), "password": payload.password},
+        )
+        assert result is not None
+        response.headers["Cache-Control"] = "no-store"
+        return result
     access = await unlock_all_patients(session, auth, payload.password)
     token = assign_unlock_token(access)
     await session.execute(delete(ClinicalAccessSession).where(ClinicalAccessSession.user_id == auth.user.id, ClinicalAccessSession.login_session_id == auth.login_session.id))
@@ -73,6 +97,12 @@ async def unlock_all(payload: ClinicalUnlockRequest, auth: Auth, session: Databa
 @router.post("/api/v1/clinical/access/lock", status_code=204)
 async def lock_all(auth: Auth, session: Database) -> Response:
     require_role(auth.user, UserRole.CLINICIAN)
+    if settings.java_business_enabled:
+        await java_business_call(
+            "POST", "clinical/access/lock", actor_id=auth.user.id,
+            body={"session_id": str(auth.login_session.id)},
+        )
+        return Response(status_code=204, headers=PRIVATE_HEADERS)
     await session.execute(delete(ClinicalAccessSession).where(ClinicalAccessSession.user_id == auth.user.id, ClinicalAccessSession.login_session_id == auth.login_session.id))
     session.add(PatientAccessAudit(actor_user_id=auth.user.id, action="clinical:lock"))
     await session.commit()
@@ -85,15 +115,31 @@ async def patients(auth: Auth, session: Database, response: Response, unlock: Un
     response.headers["Cache-Control"] = "no-store"
     if scope == "all":
         await require_all_patients(session, auth, unlock)
+    search_pattern = ""
+    if search.strip():
+        literal = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        search_pattern = "%" + literal + "%"
+    if settings.java_business_enabled:
+        params: dict[str, str | int] = {
+            "scope": scope, "search": search_pattern, "dataset": dataset, "limit": limit,
+        }
+        if after is not None:
+            params["after"] = str(after)
+        result = await java_business_call(
+            "GET", "clinical/patients", ClinicalPatientPage, actor_id=auth.user.id, params=params,
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            session.add(PatientAccessAudit(actor_user_id=auth.user.id, action=f"clinical:{scope}:list"))
+            await session.commit()
+            return result
     query = select(User).where(User.role == UserRole.PATIENT, User.is_active.is_(True))
     if scope == "examples":
         query = query.where(User.id.in_(select(StudySubject.user_id).where(StudySubject.dataset.in_(EXAMPLE_DATASETS))))
     if scope == "granted":
         query = query.join(PatientAccessGrant, PatientAccessGrant.patient_id == User.id).where(PatientAccessGrant.clinician_id == auth.user.id, PatientAccessGrant.revoked_at.is_(None))
-    if search.strip():
-        literal = search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        pattern = "%" + literal + "%"
-        query = query.where(or_(User.full_name.ilike(pattern, escape="\\"), User.username.ilike(pattern, escape="\\"), cast(User.id, String).ilike(pattern, escape="\\")))
+    if search_pattern:
+        query = query.where(or_(User.full_name.ilike(search_pattern, escape="\\"), User.username.ilike(search_pattern, escape="\\"), cast(User.id, String).ilike(search_pattern, escape="\\")))
     # Filter before counting and pagination; preserve the authorized patient scope.
     if dataset == "uci":
         query = query.where(User.username_normalized.startswith("uci_diabetes_", autoescape=True))
@@ -152,6 +198,16 @@ async def glucose_records(
     begin, finish = period(start, end)
     if before_time.tzinfo is None or not begin <= before_time < finish:
         raise HTTPException(422, "血糖记录分页位置不在所选时间范围内")
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", f"clinical/glucose/{patient_id}", ClinicalGlucosePage,
+            params={"begin": begin.isoformat(), "beforeTime": before_time.isoformat(),
+                    "beforeId": str(before_id)},
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            await session.commit()
+            return result
     page_size = 200
     rows = list(await session.scalars(
         select(GlucoseReading).where(
@@ -178,6 +234,14 @@ async def glucose_record_context(
 ) -> list[StudyEventResponse]:
     response.headers["Cache-Control"] = "no-store"
     await clinical_patient(session, auth, patient_id, scope, unlock, "glucose_context")
+    if settings.java_business_enabled:
+        result = await java_business_call(
+            "GET", f"clinical/glucose/{patient_id}/{reading_id}/context", ClinicalStudyEvents,
+            fallback_on_unavailable=True,
+        )
+        if result is not None:
+            await session.commit()
+            return result.events
     sample_at = await session.scalar(select(GlucoseReading.measured_at).where(
         GlucoseReading.id == reading_id,
         GlucoseReading.user_id == patient_id,
@@ -212,16 +276,35 @@ async def overview(patient_id: UUID, auth: Auth, session: Database, response: Re
     response.headers["Cache-Control"] = "no-store"
     begin, finish = period(start, end)
     patient = await clinical_patient(session, auth, patient_id, scope, unlock, "overview")
-    condition = (GlucoseReading.user_id == patient_id, GlucoseReading.revoked_at.is_(None), GlucoseReading.measured_at >= begin, GlucoseReading.measured_at < finish)
-    count, average, minimum, maximum = (await session.execute(select(func.count(GlucoseReading.id), func.avg(GlucoseReading.value_mg_dl), func.min(GlucoseReading.value_mg_dl), func.max(GlucoseReading.value_mg_dl)).where(*condition))).one()
-    points = list(await session.scalars(select(GlucoseReading).where(*condition).order_by(GlucoseReading.measured_at.desc(), GlucoseReading.id.desc()).limit(5000)))
-    points.reverse()
+    glucose = None
+    if settings.java_business_enabled:
+        glucose = await java_business_call(
+            "GET", f"clinical/glucose/{patient_id}/window", ClinicalGlucose,
+            params={"begin": begin.isoformat(), "finish": finish.isoformat()},
+            fallback_on_unavailable=True,
+        )
+    if glucose is None:
+        glucose = await read_clinical_glucose(session, patient_id, begin, finish)
     result = ClinicalOverview(
         patient=UserResponse.model_validate(patient), period_start=begin, period_end=finish,
-        glucose=ClinicalGlucose(summary=ClinicalGlucoseSummary(count=count, average_mg_dl=round(float(average), 1) if average is not None else None, minimum_mg_dl=minimum, maximum_mg_dl=maximum), points=[GlucoseReadingResponse.model_validate(point) for point in points], truncated=count > len(points), limit=5000),
+        glucose=glucose,
         study=await read_study(session, patient_id, begin, finish),
         profile=await read_health_profile(session, patient_id),
         wearable=await read_wearable_dashboard(session, user_id=patient_id, period_start=begin, period_end=finish),
     )
     await session.commit()
     return result
+
+
+async def read_clinical_glucose(
+    session: AsyncSession, patient_id: UUID, begin: datetime, finish: datetime
+) -> ClinicalGlucose:
+    condition = (GlucoseReading.user_id == patient_id, GlucoseReading.revoked_at.is_(None), GlucoseReading.measured_at >= begin, GlucoseReading.measured_at < finish)
+    count, average, minimum, maximum = (await session.execute(select(func.count(GlucoseReading.id), func.avg(GlucoseReading.value_mg_dl), func.min(GlucoseReading.value_mg_dl), func.max(GlucoseReading.value_mg_dl)).where(*condition))).one()
+    points = list(await session.scalars(select(GlucoseReading).where(*condition).order_by(GlucoseReading.measured_at.desc(), GlucoseReading.id.desc()).limit(5000)))
+    points.reverse()
+    return ClinicalGlucose(
+        summary=ClinicalGlucoseSummary(count=count, average_mg_dl=round(float(average), 1) if average is not None else None, minimum_mg_dl=minimum, maximum_mg_dl=maximum),
+        points=[GlucoseReadingResponse.model_validate(point) for point in points],
+        truncated=count > len(points), limit=5000,
+    )

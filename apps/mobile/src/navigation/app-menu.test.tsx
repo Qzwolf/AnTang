@@ -3,10 +3,11 @@ import { act, create } from 'react-test-renderer';
 import { AppMenu } from './app-menu';
 
 describe('AppMenu', () => {
-  test('only lists conversations, and can start a new one', async () => {
+  test('opens health, settings and positions in the continuous conversation', async () => {
     const onClose = jest.fn();
+    const onOpenHealth = jest.fn();
+    const onOpenSettings = jest.fn();
     const onSelectConversation = jest.fn();
-    const onNewChat = jest.fn();
 
     let tree: ReturnType<typeof create>;
     await act(async () => {
@@ -15,40 +16,41 @@ describe('AppMenu', () => {
           conversations={[
             {
               group: '今天',
-              id: 'conversation-1',
-              title: '最近有点担心低血糖',
+              id: 'message-1',
+              preview: '最近有点担心低血糖',
               time: '17:30',
             },
           ]}
-          activeConversationId="conversation-1"
-          onNewChat={onNewChat}
           onClose={onClose}
+          onOpenHealth={onOpenHealth}
+          onOpenSettings={onOpenSettings}
           onSelectConversation={onSelectConversation}
           username="demo-user"
           visible
+          // ===== 新增：Gadgetbridge props（测试占位） =====
+          gadgetbridgeChecking={false}
+          gadgetbridgeConnected={false}
+          gadgetbridgeSyncing={false}
+          gadgetbridgeError={null}
+          gadgetbridgeProgress={null}
+          gadgetbridgeLastSyncedAt={null}
+          onGadgetbridgeConnect={() => { }}
+          onGadgetbridgeSync={() => { }}
         />,
       );
     });
 
     act(() => {
+      tree!.root.findByProps({ accessibilityLabel: '健康档案' }).props.onPress();
+      tree!.root.findByProps({ accessibilityLabel: '打开设置' }).props.onPress();
       tree!.root
-        .findByProps({ accessibilityLabel: '最近有点担心低血糖 17:30' })
-        .props.onPress();
-      tree!.root
-        .findByProps({ accessibilityLabel: '开始新的对话' })
+        .findByProps({ accessibilityLabel: '17:30 最近有点担心低血糖' })
         .props.onPress();
     });
 
-    expect(onSelectConversation).toHaveBeenCalledWith('conversation-1');
-    expect(onNewChat).toHaveBeenCalledTimes(1);
-
-    // 导航类入口已经搬到底部 tab / 「我的」页，侧边栏不再重复。
-    for (const label of ['健康档案', '健康看板', '血糖记录', '医护授权', '检查更新']) {
-      expect(tree!.root.findAllByProps({ accessibilityLabel: label })).toHaveLength(
-        0,
-      );
-    }
-
+    expect(onOpenHealth).toHaveBeenCalledTimes(1);
+    expect(onOpenSettings).toHaveBeenCalledTimes(1);
+    expect(onSelectConversation).toHaveBeenCalledWith('message-1');
     act(() => tree!.unmount());
   });
 });
