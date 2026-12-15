@@ -36,6 +36,7 @@ from antang_api.models import (
     PsychosocialAssessment,
     User,
 )
+from antang_api.models.psychosocial import FearDiaryEntry
 
 EXPORT_FORMAT = "antang-export-v1"
 
@@ -102,6 +103,10 @@ async def build_patient_export(session: AsyncSession, user: User) -> dict[str, A
             .order_by(PsychosocialAssessment.assessed_at)
         )
     ).all()
+    diary = (await session.scalars(
+        select(FearDiaryEntry).where(FearDiaryEntry.user_id == user_id)
+        .order_by(FearDiaryEntry.created_at, FearDiaryEntry.id)
+    )).all()
     behaviors = (
         await session.scalars(
             select(FearBehaviorLog)
@@ -249,6 +254,18 @@ async def build_patient_export(session: AsyncSession, user: User) -> dict[str, A
             }
             for row in assessments
         ],
+        "fear_diary_entries": [
+            {
+                "id": str(row.id),
+                "created_at": _iso(row.created_at),
+                "note": row.note,
+                "question": row.question,
+                "answer": row.answer,
+                "summary": row.summary,
+                "reflection": row.reflection,
+            }
+            for row in diary
+        ],
         "fear_behavior_logs": [
             {
                 "id": str(row.id),
@@ -278,6 +295,7 @@ async def build_patient_export(session: AsyncSession, user: User) -> dict[str, A
             "medications": len(medications),
             "psychosocial_assessments": len(assessments),
             "fear_behavior_logs": len(behaviors),
+            "fear_diary_entries": len(diary),
             "belief_events": len(beliefs),
             "conversations": len(conversation_rows),
             "messages": len(messages),

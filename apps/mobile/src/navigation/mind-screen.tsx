@@ -2,6 +2,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { ApiClient } from "../api/client";
 import { FearBehaviorSection } from "../fear/FearBehaviorSection";
+import { FearDiary } from "../psychosocial/FearDiary";
 import { CaseGraphSection } from "../psychosocial/CaseGraphSection";
 import { DualRiskSection } from "../psychosocial/DualRiskSection";
 import { PsychosocialSection } from "../psychosocial/PsychosocialSection";
@@ -19,10 +20,16 @@ type Props = {
     | "getFearSummary"
     | "getFearBehaviorLogs"
     | "getBeliefEvents"
+    | "getFearDiary"
+    | "reviewFearDiary"
+    | "saveFearDiary"
+    | "deleteFearDiary"
+    | "getCgmSamples"
     | "deleteFearBehaviorLog"
     | "deleteBeliefEvent"
   >;
   onOpenCareSettings: () => void;
+  onOpenChat: () => void;
   /** 在「血糖和你的感觉」里点一行：切到记录页并落到那一条。 */
   onOpenRecord?: (measuredAt: string) => void;
   /** 切到「心理」时重建一次，刚在对话里记下的念头要立刻能看到。 */
@@ -41,6 +48,7 @@ type Props = {
 export function MindScreen({
   api,
   onOpenCareSettings,
+  onOpenChat,
   onOpenRecord,
   visible = true,
 }: Props) {
@@ -59,6 +67,7 @@ export function MindScreen({
         </Text>
       </View>
 
+      {visible && <FearDiary api={api} onOpenChat={onOpenChat} />}
       <DualRiskSection api={api} onOpenRecord={onOpenRecord} />
 
       <CaseGraphSection api={api} />

@@ -3,6 +3,7 @@
 import asyncio
 import os
 from pathlib import Path
+import subprocess
 import sys
 from uuid import uuid4
 
@@ -19,6 +20,17 @@ from antang_api.settings import settings
 API = Path(__file__).resolve().parents[1]
 
 
+async def upgrade_database(url: str, revision: str) -> None:
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "alembic", "upgrade", revision],
+        cwd=API,
+        env=dict(os.environ, DATABASE_URL=url),
+        capture_output=True,
+    )
+    assert result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace")
+
+
 @pytest.mark.parametrize("parent", ["k48e9f1a6b52", "q64b9d6e0c83"])
 async def test_existing_local_and_server_branches_upgrade_without_losing_users(parent):
     # The outer test runner already supplied a temporary test database. Never run
@@ -33,26 +45,10 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
     database = create_async_engine(url)
     user_id = uuid4()
 
-    async def upgrade(revision):
-        environment = dict(os.environ, DATABASE_URL=url)
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "alembic",
-            "upgrade",
-            revision,
-            cwd=API,
-            env=environment,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await process.communicate()
-        assert process.returncode == 0, (stdout + stderr).decode()
-
     async with admin.connect() as connection:
         await connection.execute(text(f'CREATE DATABASE "{name}"'))
     try:
-        await upgrade(parent)
+        await upgrade_database(url, parent)
         async with database.begin() as connection:
             await connection.execute(
                 text(
@@ -68,7 +64,7 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
                     ),
                     {"id": user_id},
                 )
-        await upgrade("head")
+        await upgrade_database(url, "head")
         async with database.connect() as connection:
             row = (
                 await connection.execute(
@@ -86,7 +82,7 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
                 await connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 )
-            ).scalar_one() == "x4a5b6c7d8e9"
+            ).scalar_one() == "a7d8e9f0a1b2"
     finally:
         await database.dispose()
         async with admin.connect() as connection:
@@ -96,7 +92,7 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
 
 def test_unified_schema_has_one_head():
     config = Config(str(API / "alembic.ini"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["x4a5b6c7d8e9"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["a7d8e9f0a1b2"]
 
 
 async def test_personal_glucose_sources_survive_the_team_branch_upgrade():
@@ -112,26 +108,10 @@ async def test_personal_glucose_sources_survive_the_team_branch_upgrade():
     database = create_async_engine(url)
     user_id = uuid4()
 
-    async def upgrade(revision):
-        environment = dict(os.environ, DATABASE_URL=url)
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            "alembic",
-            "upgrade",
-            revision,
-            cwd=API,
-            env=environment,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await process.communicate()
-        assert process.returncode == 0, (stdout + stderr).decode()
-
     async with admin.connect() as connection:
         await connection.execute(text(f'CREATE DATABASE "{name}"'))
     try:
-        await upgrade("h1c2d3e4f5a6")
+        await upgrade_database(url, "h1c2d3e4f5a6")
         async with database.begin() as connection:
             await connection.execute(
                 text(
@@ -149,7 +129,7 @@ async def test_personal_glucose_sources_survive_the_team_branch_upgrade():
                     ),
                     {"id": uuid4(), "user": user_id, "value": value, "source": source},
                 )
-        await upgrade("head")
+        await upgrade_database(url, "head")
         async with database.connect() as connection:
             rows = (
                 await connection.execute(

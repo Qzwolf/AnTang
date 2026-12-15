@@ -22,6 +22,7 @@ from antang_api.llm import (
 )
 from antang_api.log_config import configure_logging
 from antang_api.routers.auth import router as auth_router
+from antang_api.routers.fear_diary import router as fear_diary_router
 from antang_api.routers.administration import router as administration_router
 from antang_api.routers.chat import router as chat_router
 from antang_api.routers.health_profile import router as health_profile_router
@@ -191,6 +192,7 @@ app = FastAPI(
 app.include_router(clinical_router)
 app.mount("/clinician/assets", StaticFiles(directory=Path(__file__).resolve().parent / "clinical_web", check_dir=False), name="clinical-assets")
 app.include_router(auth_router)
+app.include_router(fear_diary_router)
 app.include_router(administration_router)
 app.include_router(patient_access_router)
 app.include_router(chat_router)

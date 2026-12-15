@@ -3,6 +3,7 @@ import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 
 import type { TokenStore } from "../auth/token-store";
+import { parseEntries, parseEntry, parseReview, type DiaryDraft, type ReviewInput } from "./fear-diary";
 import { consumeChatStream } from "./ndjson";
 import {
   parseAuthResult,
@@ -1260,6 +1261,33 @@ export class ApiClient {
     );
     if (!response.ok) throw await this.apiError(response);
     return parsePsychosocialProfile(await responseJson(response));
+  }
+
+  async getFearDiary() {
+    const response = await this.authorizedFetch('/api/v1/fear-diary');
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntries(await responseJson(response));
+  }
+
+  async reviewFearDiary(draft: ReviewInput) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/review', {
+      method: 'POST', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseReview(await responseJson(response));
+  }
+
+  async saveFearDiary(id: string, draft: DiaryDraft) {
+    const response = await this.authorizedFetch(`/api/v1/fear-diary/${id}`, {
+      method: 'PUT', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async deleteFearDiary(id: string) {
+    const response = await this.authorizedFetch(`/api/v1/fear-diary/${id}`, { method: 'DELETE' });
+    if (!response.ok) throw await this.apiError(response);
   }
 
   async getCaseGraph(): Promise<CaseGraph> {
