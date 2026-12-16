@@ -13,7 +13,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from antang_api.database import get_session
+from antang_api.database import get_session, lock_user_conversation
+from antang_api.psychosocial.diary_links import remove_linked_cards
 from antang_api.models import (
     User, Message, MessageRole, MessageStatus, ProactiveCareSettings,
     ProactiveCareTask, ProactiveCareTaskKind, ProactiveCareTaskStatus,
@@ -91,6 +92,7 @@ class Entry(EntryInput):
     id: UUID
     created_at: datetime
     chat_cards: DiaryCards | None = None
+    has_linked_cards: bool = False
     follow_up: FollowUp | None = None
 
 
@@ -219,10 +221,15 @@ async def save_entry(entry_id: UUID, body: EntryInput, user: Patient, session: S
 
 
 @router.delete("/{entry_id}", status_code=204)
-async def delete_entry(entry_id: UUID, user: Patient, session: Session):
+async def delete_entry(
+    entry_id: UUID, user: Patient, session: Session, include_cards: bool = False
+):
+    await lock_user_conversation(session, user.id)
     entry = await session.get(FearDiaryEntry, (user.id, entry_id), with_for_update=True)
     if entry is not None:
         await _cancel_pending(session, entry)
+        if include_cards and entry.chat_cards is not None:
+            await remove_linked_cards(session, entry)
     await session.execute(
         delete(FearDiaryEntry).where(
             FearDiaryEntry.user_id == user.id, FearDiaryEntry.id == entry_id
@@ -253,16 +260,24 @@ async def confirm_cards(source_id: UUID, body: DiaryCards, user: Patient, sessio
         note=body.situation or body.thought or body.feeling or body.actions[0].text,
     )
     session.add(entry)
+    card_ids = {}
     for layer, kind, text in (("cognitive", "thought", body.thought),
                               ("affective", "emotion", body.feeling)):
         if text:
-            await add_node(session, user_id=user.id, layer=layer, kind=kind,
-                           text=text, source_message_id=source_id)
-    for action in body.actions:
-        if action.kind:
-            record_behavior(session, user_id=user.id, kind=action.kind, count=action.count,
-                            note=action.text, source_message_id=source_id,
-                            occurred_at=source.created_at)
+            node = await add_node(
+                session, user_id=user.id, layer=layer, kind=kind,
+                text=text, source_message_id=source_id,
+            )
+            card_ids["thought" if kind == "thought" else "feeling"] = str(node.id)
+    logs = {
+        f"action_{index}": record_behavior(
+            session, user_id=user.id, kind=action.kind, count=action.count,
+            note=action.text, source_message_id=source_id, occurred_at=source.created_at,
+        )
+        for index, action in enumerate(body.actions) if action.kind
+    }
+    await session.flush()
+    entry.card_ids = {**card_ids, **{slot: str(log.id) for slot, log in logs.items()}}
     await session.commit()
     return entry
 

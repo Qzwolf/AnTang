@@ -19,12 +19,15 @@ from antang_api.export import build_patient_export
 from antang_api.behavioral import (
     BEHAVIOR_KIND_LABELS,
     delete_behavior_log,
+    record_behavior,
     delete_belief_event,
     read_behavior_logs,
     read_belief_events,
     read_fear_summary,
 )
-from antang_api.database import get_session
+from antang_api.database import get_session, lock_user_conversation
+from antang_api.psychosocial.diary_links import correct_card, linked_entry, update_link
+from antang_api.schemas.diary_cards import BehaviorCorrection, NodeCorrection
 from antang_api.health_profile.cgm_import import CgmParseError, parse_cgm_csv
 from antang_api.health_profile.cgm_store import read_samples, store_import
 from antang_api.schemas.cgm import (
@@ -117,6 +120,8 @@ from antang_api.psychosocial import (
 from antang_api.psychosocial.report import patient_assessment_response
 from antang_api.models import (
     HYPOGLYCEMIA_BELIEFS,
+    FearBehaviorLog,
+    GraphNode,
     ActivityLog,
     HealthProfileChange,
     MealLog,
@@ -856,6 +861,47 @@ async def list_hypoglycemia_belief_events(
     ]
 
 
+async def _active_log(session: AsyncSession, user_id: UUID, log_id: UUID) -> FearBehaviorLog:
+    await lock_user_conversation(session, user_id)
+    log = await session.scalar(
+        select(FearBehaviorLog).where(
+            FearBehaviorLog.user_id == user_id,
+            FearBehaviorLog.id == log_id,
+            FearBehaviorLog.deleted_at.is_(None),
+        ).with_for_update()
+    )
+    if log is None:
+        raise HTTPException(404, "没有这条记录，请刷新后再试。")
+    return log
+
+
+@router.patch("/fear-behavior/{log_id}", response_model=BehaviorLogResponse)
+async def correct_behavior_log(
+    log_id: UUID,
+    body: BehaviorCorrection,
+    user: Annotated[User, Depends(get_patient_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> BehaviorLogResponse:
+    log = await _active_log(session, user.id, log_id)
+    if (log.note, log.kind, log.count) != (body.text, body.kind, body.count):
+        # Keep the original as withdrawn for clinicians. A correction is not a new event.
+        entry = await linked_entry(session, log)
+        correct_card(entry, log_id, body)
+        await delete_behavior_log(session, user_id=user.id, log_id=log_id)
+        log = record_behavior(
+            session, user_id=user.id, kind=body.kind, count=body.count, note=body.text,
+            occurred_at=log.occurred_at, source_message_id=log.source_message_id,
+        )
+        await session.flush()
+        update_link(entry, log_id, log.id)
+    result = BehaviorLogResponse(
+        id=log.id, kind=log.kind, label=BEHAVIOR_KIND_LABELS[log.kind],
+        count=log.count, note=log.note, occurred_at=log.occurred_at,
+    )
+    await session.commit()
+    return result
+
+
 @router.delete("/fear-behavior/{log_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_fear_behavior_log(
     log_id: UUID,
@@ -868,6 +914,8 @@ async def delete_fear_behavior_log(
     否则「自行调药」这类需要复诊核对的事，患者单方面就能抹掉。
     """
 
+    log = await _active_log(session, user.id, log_id)
+    update_link(await linked_entry(session, log), log_id)
     deleted = await delete_behavior_log(session, user_id=user.id, log_id=log_id)
     if not deleted:
         raise HTTPException(
@@ -1275,16 +1323,51 @@ async def export_patient_data(
     )
 
 
+async def _owned_node(session: AsyncSession, user_id: UUID, node_id: UUID) -> GraphNode:
+    await lock_user_conversation(session, user_id)
+    node = await session.scalar(
+        select(GraphNode).where(
+            GraphNode.id == node_id, GraphNode.user_id == user_id
+        ).with_for_update()
+    )
+    if node is None:
+        raise HTTPException(404, "没有这张卡片，请刷新后再试。")
+    return node
+
+
+@router.patch("/case-graph/{node_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def correct_case_node(
+    node_id: UUID,
+    body: NodeCorrection,
+    user: Annotated[User, Depends(get_patient_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    node = await _owned_node(session, user.id, node_id)
+    if node.text not in (body.original, body.text):
+        raise HTTPException(409, "这张卡片已被修改，请重新打开心理页再试。")
+    correct_card(await linked_entry(session, node), node.id, body.text)
+    node.text = body.text
+    await session.commit()
+
+
+@router.delete("/case-graph/{node_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_case_node(
+    node_id: UUID,
+    user: Annotated[User, Depends(get_patient_user)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> None:
+    node = await _owned_node(session, user.id, node_id)
+    update_link(await linked_entry(session, node), node_id)
+    await session.delete(node)
+    await session.commit()
+
+
 @router.get("/case-graph", response_model=CaseGraphResponse)
 async def get_case_graph(
     user: Annotated[User, Depends(get_patient_user)],
     session: Annotated[AsyncSession, Depends(get_session)],
 ) -> CaseGraphResponse:
-    """患者自己那张认知图与情绪图的只读视图。
-
-    这里只读：节点是他原话说出来的，改、删都要他再说一次，
-    所以这个接口不提供写入，界面也不给「编辑」。
-    """
+    """读取患者自己的认知图与情绪图。"""
 
     snapshot = await graph_snapshot(session, user_id=user.id)
     raw_nodes = snapshot.get("nodes")

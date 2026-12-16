@@ -42,6 +42,7 @@ from antang_api.psychosocial import (
 )
 from antang_api.psychosocial.dual_risk import SENSATION_LOOKBACK, needs_follow_up
 from antang_api.psychosocial.graphs import (
+    GraphFocus,
     choose_focus,
     graph_snapshot,
     render_graph_focus,
@@ -49,6 +50,7 @@ from antang_api.psychosocial.graphs import (
 from antang_api.psychosocial.two_draft import numbers_in, refine_wording
 from antang_api.models import (
     AgentRun,
+    GraphNode,
     AgentRunStatus,
     CarePlan,
     CarePlanStatus,
@@ -753,17 +755,17 @@ class ProactiveCareProcessor:
                 silent_lows_count = 1
 
             # 图有用的时候才有用：话题由它来挑，但挑不出来不许硬凑。
+            graph_focus = None
             graph_focus_text = ""
             if task.kind == ProactiveCareTaskKind.ROUTINE_CHECK_IN:
                 mentioned = tuple(
                     message.content for message in recent_messages[-6:]
                 )
-                graph_focus_text = render_graph_focus(
-                    choose_focus(
-                        await graph_snapshot(session, user_id=task.user_id),
-                        mentioned=mentioned,
-                    )
+                graph_focus = choose_focus(
+                    await graph_snapshot(session, user_id=task.user_id),
+                    mentioned=mentioned,
                 )
+                graph_focus_text = render_graph_focus(graph_focus)
 
             context_payload: dict[str, Any] = {
                 "must_send": True,
@@ -1045,6 +1047,8 @@ class ProactiveCareProcessor:
             health_question=health_question,
             expected_health_evidence=expected_health_evidence,
             expected_health_event_key=expected_health_event_key,
+            expected_signal=behavior_signal,
+            expected_focus=graph_focus,
         )
 
     async def _finish(
@@ -1066,6 +1070,8 @@ class ProactiveCareProcessor:
         health_question: str | None = None,
         expected_health_evidence: dict[str, object] | None = None,
         expected_health_event_key: str | None = None,
+        expected_signal: BehaviorSignal | None = None,
+        expected_focus: GraphFocus | None = None,
     ) -> None:
         async with self._sessions() as session:
             await lock_user_conversation(session, user_id)
@@ -1179,6 +1185,24 @@ class ProactiveCareProcessor:
                 authorization_reason = "signals_disabled"
             elif task_kind == ProactiveCareTaskKind.HEALTH_EVENT and not live_settings.health_events_enabled:
                 authorization_reason = "health_events_disabled"
+
+            # Card edits and withdrawals take the same conversation lock.
+            if authorization_reason is None and message and expected_focus:
+                current = await session.scalar(
+                    select(GraphNode.text).where(
+                        GraphNode.id == UUID(expected_focus.node_id),
+                        GraphNode.user_id == user_id,
+                    )
+                )
+                if current != expected_focus.text:
+                    authorization_reason = "card_changed"
+            if authorization_reason is None and message and expected_signal:
+                signals = await behavior_signals(
+                    session, user_id=user_id, now=finished_at,
+                    timezone_name=live_settings.timezone,
+                )
+                if expected_signal not in signals:
+                    authorization_reason = "behavior_signal_gone"
 
             if authorization_reason is None and task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
                 # The patient can lower the cap while the draft is being reviewed.

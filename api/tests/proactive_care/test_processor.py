@@ -2264,7 +2264,9 @@ async def test_a_draft_without_numbers_skips_the_second_pass(
     assert calls == []
 
 
+@pytest.mark.parametrize("withdrawn", [False, True])
 async def test_a_signal_comes_with_one_small_thing_to_do(
+    withdrawn: bool,
     committed_user_id: UUID,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2293,7 +2295,13 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
         )
         await session.commit()
 
+    checks = 0
+
     async def fake_signals(*_args: object, **_kwargs: object) -> list[BehaviorSignal]:
+        nonlocal checks
+        checks += 1
+        if withdrawn and checks > 1:
+            return []
         return [
             BehaviorSignal(
                 kind="repeated_check",
@@ -2329,6 +2337,17 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
 
     payload = json.loads(draft_graph.calls[0][0]["messages"][0].content)
     assert payload["suggested_action"]["text"] == ACTIONS["wait_ten_minutes"].text
+    async with session_factory() as session:
+        task = await session.scalar(select(ProactiveCareTask).where(
+            ProactiveCareTask.user_id == committed_user_id,
+            ProactiveCareTask.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL,
+        ))
+        assert task is not None
+        if withdrawn:
+            assert task.status == ProactiveCareTaskStatus.CANCELLED
+            assert task.outcome_reason == "behavior_signal_gone"
+        else:
+            assert task.status == ProactiveCareTaskStatus.COMPLETED
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -2376,7 +2395,7 @@ async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_
         if cancel:
             assert sent is None and task.status == ProactiveCareTaskStatus.CANCELLED
         else:
-            assert sent and "担心日记" in sent.proactive_reason
+            assert sent and sent.proactive_reason and "担心日记" in sent.proactive_reason
             assert task.status == ProactiveCareTaskStatus.COMPLETED
 
 

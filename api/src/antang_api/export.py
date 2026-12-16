@@ -110,7 +110,7 @@ async def build_patient_export(session: AsyncSession, user: User) -> dict[str, A
     behaviors = (
         await session.scalars(
             select(FearBehaviorLog)
-            .where(FearBehaviorLog.user_id == user_id)
+            .where(FearBehaviorLog.user_id == user_id, FearBehaviorLog.deleted_at.is_(None))
             .order_by(FearBehaviorLog.occurred_at)
         )
     ).all()

@@ -218,6 +218,39 @@ test('分步回顾遇到当前风险后立即暂停，未确认的内容不自�
   await tap('关闭');
 });
 
+test('关联删除需逐次勾选，取消和网络失败都不移除本地日记', async () => {
+  await tap('离开日记');
+  const entry = { id: 'diary', note: '担心', created_at: new Date().toISOString(),
+    has_linked_cards: true, chat_cards: { thought: '担心', actions: [] } };
+  api.getFearDiary.mockResolvedValue([entry]);
+  await tap('查看已保存的日记');
+  const together = '同时删除本次生成的卡片';
+  await tap('删除这条日记');
+  expect(control(together).props.accessibilityState.checked).toBe(false);
+  await tap(together);
+  await tap('取消删除日记');
+  expect(api.deleteFearDiary).not.toHaveBeenCalled();
+  await tap('删除这条日记');
+  expect(control(together).props.accessibilityState.checked).toBe(false);
+  api.deleteFearDiary.mockRejectedValueOnce(new Error('未连接'));
+  await tap('确认删除日记');
+  expect(api.deleteFearDiary).toHaveBeenCalledWith('diary', false);
+  await tap(together);
+  await tap('确认删除日记');
+  expect(api.deleteFearDiary).toHaveBeenCalledWith('diary', true);
+  expect(tree.root.findAllByProps({ accessibilityLabel: '删除这条日记' })).toHaveLength(0);
+});
+
+test('手写日记不提供关联删除', async () => {
+  await tap('离开日记');
+  api.getFearDiary.mockResolvedValue([{ id: 'plain', note: '担心', created_at: new Date().toISOString() }]);
+  await tap('查看已保存的日记');
+  await tap('删除这条日记');
+  expect(tree.root.findAllByProps({ accessibilityLabel: '同时删除本次生成的卡片' })).toHaveLength(0);
+  await tap('确认删除日记');
+  expect(api.deleteFearDiary).toHaveBeenCalledWith('plain', false);
+});
+
 test('从聊天卡片回顾同一件事，补写结果时沿用原日记', async () => {
   await tap('离开日记');
   const item = { id: 'my-entry', note: '昨晚', created_at: new Date().toISOString(),

@@ -14,7 +14,10 @@ import { accent, DiaryIcon, DiaryLandscape, ReflectionSummary } from './DiaryVis
 
 type DiaryApi = Pick<ApiClient, 'getFearDiary' | 'saveFearDiary' | 'deleteFearDiary' | 'completeChatReflection' | 'bookDiaryFollowUp' | 'cancelDiaryFollowUp' | 'reviewFearDiary' | 'getCgmSamples' | 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs'>;
 type Mode = 'plain' | 'guided';
-type Props = { api: DiaryApi; onOpenChat: () => void };
+type Props = {
+  api: DiaryApi; onOpenChat: () => void;
+  revision?: number; onCardsRemoved?: () => void;
+};
 type Question = { question: DiaryQuestion; text: string };
 
 function Button({ label, onPress, disabled = false }: {
@@ -218,30 +221,76 @@ function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved }: Props 
   </Modal>;
 }
 
-export function FearDiary({ api, onOpenChat }: Props) {
+function DeleteDiary({ entry, disabled, onRemove }: {
+  entry: DiaryEntry; disabled: boolean; onRemove: (includeCards: boolean) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const [includeCards, setIncludeCards] = useState(false);
+  const linked = !!entry.chat_cards && !!entry.has_linked_cards;
+  if (!confirming) return <Pressable accessibilityRole="button" accessibilityLabel="删除这条日记"
+    style={s.remove} disabled={disabled} onPress={() => { setIncludeCards(false); setConfirming(true); }}>
+    <Text style={s.removeText}>删除这条日记</Text>
+  </Pressable>;
+
+  return <View style={s.confirm}>
+    <Text style={s.label}>删除这条日记？</Text>
+    <Text style={s.hint}>日记和回顾会删除，待发的日记回访会取消。原聊天会保留。</Text>
+    {linked && <>
+      <Pressable accessibilityRole="checkbox" accessibilityLabel="同时删除本次生成的卡片"
+        accessibilityState={{ checked: includeCards, disabled }} disabled={disabled}
+        onPress={() => setIncludeCards(value => !value)} style={s.checkboxRow}>
+        <View style={[s.box, includeCards && s.checked]}>
+          <Text style={s.tick}>{includeCards ? '✓' : ''}</Text>
+        </View>
+        <Text style={s.optionLabel}>同时删除本次生成的卡片</Text>
+      </Pressable>
+      <Text style={s.hint}>{includeCards
+        ? '会删除本次关联的念头、感受及连线，撤回关联行为。授权医护仍可查看已撤回的行为。'
+        : '保留独立的念头、感受和行为卡片。'}</Text>
+    </>}
+    <View style={s.actions}>
+      <Pressable accessibilityRole="button" accessibilityLabel="取消删除日记" disabled={disabled}
+        onPress={() => setConfirming(false)} style={s.choice}>
+        <Text style={s.linkText}>取消</Text>
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="确认删除日记" disabled={disabled}
+        onPress={() => onRemove(linked && includeCards)} style={s.choice}>
+        <Text style={s.removeText}>{linked && includeCards ? '删除日记和卡片' : '仅删除日记'}</Text>
+      </Pressable>
+    </View>
+  </View>;
+}
+
+export function FearDiary({ api, onOpenChat, revision = 0, onCardsRemoved }: Props) {
   const [editing, setEditing] = useState<Mode | DiaryEntry | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string | null>(null);
-  const version = useRef(0);
-  useEffect(() => () => { version.current++; }, []);
+  const [reload, setReload] = useState(0);
 
-  async function load() {
-    const stamp = ++version.current;
+  function load() {
     setExpanded(true); setLoading(true); setError('');
-    try {
-      const data = await api.getFearDiary();
-      if (stamp === version.current) setEntries(data);
-    } catch (reason) { if (stamp === version.current) setError(errorMessage(reason)); }
-    finally { if (stamp === version.current) setLoading(false); }
+    setReload(n => n + 1);
   }
-  async function remove(id: string) {
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    void api.getFearDiary().then(data => {
+      if (active) { setEntries(data); setError(''); }
+    }).catch(reason => {
+      if (active) { setEntries([]); setError(errorMessage(reason)); }
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [api, expanded, reload, revision]);
+
+  async function remove(id: string, includeCards: boolean) {
     setPending(id); setError('');
     try {
-      await api.deleteFearDiary(id);
-      setEntries((rows) => rows.filter((entry) => entry.id !== id));
+      await api.deleteFearDiary(id, includeCards);
+      setEntries(rows => rows.filter(entry => entry.id !== id));
+      if (includeCards) onCardsRemoved?.();
     } catch (reason) { setError(errorMessage(reason)); }
     finally { setPending(null); }
   }
@@ -281,10 +330,8 @@ export function FearDiary({ api, onOpenChat }: Props) {
         {entry.chat_cards && !entry.reflection && <Button label="继续回顾这件事"
           disabled={pending !== null} onPress={() => setEditing(entry)} />}
         <DiaryFollowUp api={api} id={entry.id} initial={entry.follow_up} />
-        <Pressable accessibilityRole="button" accessibilityLabel="删除这条日记" style={s.remove}
-          disabled={pending !== null} onPress={() => Alert.alert('删除这条日记？', '日记和待发回访会一起删除，原聊天和独立的心理卡片会保留。', [
-          { text: '保留', style: 'cancel' }, { text: '删除', style: 'destructive', onPress: () => void remove(entry.id) },
-        ])}><Text style={s.removeText}>删除这条日记</Text></Pressable>
+        <DeleteDiary entry={entry} disabled={pending !== null}
+          onRemove={includeCards => void remove(entry.id, includeCards)} />
       </View>)}
       {!loading && !error && !entries.length && <Text style={s.hint}>还没有保存日记。</Text>}
     </>}
@@ -322,6 +369,13 @@ const s = StyleSheet.create({
   timeInput: { flexGrow: 1, minWidth: 158, paddingHorizontal: 10, minHeight: 44,
     borderColor: colors.line, borderWidth: 1, borderRadius: 12, color: colors.ink, fontSize: 15 },
   unit: { fontSize: 13, color: colors.muted, marginTop: 2 },
+  confirm: { backgroundColor: '#FFF7F4', borderRadius: radii.md, padding: 14, gap: 8 },
+  checkboxRow: { flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 44 },
+  box: { height: 22, width: 22, alignItems: 'center', justifyContent: 'center', borderRadius: 6,
+    borderColor: colors.muted, backgroundColor: colors.paper, borderWidth: 1 },
+  checked: { backgroundColor: accent, borderColor: accent },
+  tick: { color: colors.white, fontSize: 15, fontWeight: '700' },
+  optionLabel: { flex: 1, fontSize: 15, color: colors.ink, fontWeight: '500' },
   remove: { alignSelf: 'flex-end', justifyContent: 'center', minHeight: 44 },
   removeText: { fontSize: 14, color: '#955449' },
   urgent: { padding: spacing.md, borderRadius: radii.md, backgroundColor: '#FCEDE5' },

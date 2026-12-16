@@ -3,7 +3,7 @@ import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 
 import type { TokenStore } from "../auth/token-store";
-import { parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
+import { parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type ActionKind, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
 import { consumeChatStream } from "./ndjson";
 import {
   parseAuthResult,
@@ -1324,8 +1324,26 @@ export class ApiClient {
     if (!response.ok) throw await this.apiError(response);
   }
 
-  async deleteFearDiary(id: string) {
-    const response = await this.authorizedFetch(`/api/v1/fear-diary/${id}`, { method: 'DELETE' });
+  async deleteFearDiary(id: string, includeCards = false) {
+    const query = includeCards ? '?include_cards=true' : '';
+    const response = await this.authorizedFetch(
+      `/api/v1/fear-diary/${encodeURIComponent(id)}${query}`, { method: 'DELETE' },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async correctCaseNode(id: string, original: string, text: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify({ original, text }) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async deleteCaseNode(id: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`, { method: 'DELETE' },
+    );
     if (!response.ok) throw await this.apiError(response);
   }
 
@@ -1397,6 +1415,17 @@ export class ApiClient {
     );
     if (!response.ok) throw await this.apiError(response);
     return parseBeliefEvents(await responseJson(response));
+  }
+
+  async correctFearBehaviorLog(
+    id: string, change: { text: string; kind: ActionKind; count: number },
+  ): Promise<FearBehaviorLog> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/fear-behavior/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(change) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseFearBehaviorLogs([await responseJson(response)])[0];
   }
 
   async deleteFearBehaviorLog(id: string): Promise<void> {

@@ -31,6 +31,7 @@ export type DiaryCards = {
 export type ChatDiaryProposal = DiaryCards & { source_message_id: string };
 export type DiaryFollowUp = { due_at: string; status: string };
 export type DiaryEntry = DiaryDraft & {
+  has_linked_cards?: boolean;
   id: string; created_at: string; chat_cards?: DiaryCards | null; follow_up?: DiaryFollowUp | null;
 };
 export type DiaryReview =
@@ -64,6 +65,7 @@ export function parseEntry(value: unknown): DiaryEntry {
     || !optionalText(value.summary) || !optionalText(value.answer)) throw new Error('日记格式有误');
   return { id: value.id, created_at: value.created_at, note: value.note, question: value.question,
     answer: value.answer, summary: value.summary, reflection: parseReflection(value.reflection),
+    has_linked_cards: value.has_linked_cards === true,
     chat_cards: value.chat_cards == null ? null : parseCards(value.chat_cards),
     follow_up: value.follow_up == null ? null : parseDiaryFollowUp(value.follow_up) };
 }

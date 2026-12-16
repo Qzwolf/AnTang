@@ -1003,6 +1003,40 @@ test('getFearBehaviorLogs reads the records with their labels and ids', async ()
   ]);
 });
 
+test('card corrections are scoped to one id and diary deletion only includes cards on opt-in', async () => {
+  const id = '0f080e32-35c6-4f92-8fee-0cc98dcc7dde';
+  const seen: { url: string; method?: string; body?: string }[] = [];
+  const fetchMock = jest.fn(async (url: string, init: { method?: string; body?: string }) => {
+    seen.push({ url, method: init.method, body: init.body });
+    return {
+      status: 200, ok: true, headers: new Headers(), body: null,
+      json: async () => ({
+        id, kind: 'extra_check', label: '额外查血糖', count: 2, note: '多测了两次',
+        occurred_at: '2026-10-30T23:10:00+08:00',
+      }),
+    } as Awaited<ReturnType<FetchFunction>>;
+  });
+  const client = new ApiClient('http://api.test', new MemoryTokenStore(oldTokens), jest.fn(),
+    fetchMock as unknown as FetchFunction);
+  await client.correctCaseNode(id, '紧张', '有些不安');
+  await client.deleteCaseNode(id);
+  const change = { kind: 'extra_check' as const, text: '多测了两次', count: 2 };
+  const result = await client.correctFearBehaviorLog(id, change);
+  expect(result.note).toBe(change.text);
+  await client.deleteFearDiary(id);
+  await client.deleteFearDiary(id, true);
+  expect(seen.map(request => [request.method, new URL(request.url).pathname + new URL(request.url).search]))
+    .toEqual([
+      ['PATCH', '/api/v1/health-profile/case-graph/' + id],
+      ['DELETE', '/api/v1/health-profile/case-graph/' + id],
+      ['PATCH', '/api/v1/health-profile/fear-behavior/' + id],
+      ['DELETE', '/api/v1/fear-diary/' + id],
+      ['DELETE', '/api/v1/fear-diary/' + id + '?include_cards=true'],
+    ]);
+  expect(JSON.parse(seen[0].body!)).toEqual({ original: '紧张', text: '有些不安' });
+  expect(JSON.parse(seen[2].body!)).toEqual(change);
+});
+
 test('deleting a record calls the path that names that exact record', async () => {
   const store = new MemoryTokenStore(oldTokens);
   const seen: { url: string; method?: string }[] = [];

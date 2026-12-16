@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { ApiClient } from "../api/client";
@@ -16,6 +17,9 @@ type Props = {
     | "getWho5Instrument"
     | "recordPsychosocialAssessment"
     | "getCaseGraph"
+    | "correctCaseNode"
+    | "deleteCaseNode"
+    | "correctFearBehaviorLog"
     | "getDualRiskEntries"
     | "getFearSummary"
     | "getFearBehaviorLogs"
@@ -52,6 +56,9 @@ export function MindScreen({
   onOpenRecord,
   visible = true,
 }: Props) {
+  const [diaryRevision, setDiaryRevision] = useState(0);
+  const [cardsRevision, setCardsRevision] = useState(0);
+  const refreshDiary = () => setDiaryRevision(n => n + 1);
   // 用 key 让切回来时重新拉一次：量表上次填写时间、念头条数都会变。
   return (
     <ScrollView
@@ -67,14 +74,15 @@ export function MindScreen({
         </Text>
       </View>
 
-      {visible && <FearDiary api={api} onOpenChat={onOpenChat} />}
+      {visible && <FearDiary api={api} onOpenChat={onOpenChat} revision={diaryRevision}
+        onCardsRemoved={() => setCardsRevision(n => n + 1)} />}
       <DualRiskSection api={api} onOpenRecord={onOpenRecord} />
 
-      <CaseGraphSection api={api} />
+      <CaseGraphSection key={'graph-' + cardsRevision} api={api} onChanged={refreshDiary} />
 
       <PsychosocialSection api={api} />
 
-      <FearBehaviorSection api={api} mode="all" />
+      <FearBehaviorSection key={'logs-' + cardsRevision} api={api} mode="all" onChanged={refreshDiary} />
 
       <View style={styles.group}>
         <Pressable

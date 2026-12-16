@@ -14,6 +14,7 @@ import type {
   FearSummary,
   HypoglycemiaBeliefNode,
 } from '../api/types';
+import { CardControls } from '../psychosocial/CardControls';
 import { colors, radii, spacing, typefaces } from '../ui/theme';
 
 /**
@@ -54,6 +55,7 @@ export type FearBehaviorSectionProps = {
     | 'getFearSummary'
     | 'getFearBehaviorLogs'
     | 'getBeliefEvents'
+    | 'correctFearBehaviorLog'
     | 'deleteFearBehaviorLog'
     | 'deleteBeliefEvent'
   >;
@@ -65,13 +67,13 @@ export type FearBehaviorSectionProps = {
    * 拆开是因为两件事对患者的含义不同：念头是理解，记录是管理权。
    */
   mode?: 'all' | 'beliefs' | 'records';
+  onChanged?: () => void;
 };
-
-type PendingDelete = { kind: 'behavior' | 'belief'; id: string };
 
 export function FearBehaviorSection({
   api,
   mode = 'all',
+  onChanged,
 }: FearBehaviorSectionProps) {
   const [summary, setSummary] = useState<FearSummary | null>(null);
   const [logs, setLogs] = useState<FearBehaviorLog[]>([]);
@@ -79,7 +81,7 @@ export function FearBehaviorSection({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [pending, setPending] = useState<PendingDelete | null>(null);
+  const [pending, setPending] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   // 念头默认收起：摊开「低血糖会死」这类原话对刚从低血糖里缓过来的人是加码，
   // 想看的自己点开，不想看的不用被一次全灌进来。
@@ -112,31 +114,29 @@ export function FearBehaviorSection({
     };
   }, [api]);
 
-  const remove = useCallback(
-    async (target: PendingDelete): Promise<void> => {
-      setDeleting(true);
-      try {
-        if (target.kind === 'behavior') {
-          await api.deleteFearBehaviorLog(target.id);
-          setLogs((current) => current.filter((log) => log.id !== target.id));
-        } else {
-          await api.deleteBeliefEvent(target.id);
-          setEvents((current) =>
-            current.filter((event) => event.id !== target.id),
-          );
-        }
-        setActionError(null);
-        setPending(null);
-        // 汇总的数字要跟着变，否则刚删掉的那几条还挂在「6 次」里。
-        setSummary(await api.getFearSummary());
-      } catch (reason) {
-        setActionError(errorMessage(reason));
-      } finally {
-        setDeleting(false);
-      }
-    },
-    [api],
-  );
+  const refreshSummary = useCallback(async () => {
+    setActionError(null);
+    try {
+      setSummary(await api.getFearSummary());
+    } catch {
+      setSummary(null);
+      setActionError('记录已更新，汇总暂时无法读取，请重新打开心理页。');
+    }
+  }, [api]);
+
+  async function removeBelief(id: string) {
+    setDeleting(true);
+    try {
+      await api.deleteBeliefEvent(id);
+      setEvents(current => current.filter(event => event.id !== id));
+      setPending(null);
+      await refreshSummary();
+    } catch (reason) {
+      setActionError(errorMessage(reason));
+    } finally {
+      setDeleting(false);
+    }
+  }
 
   return (
     <View style={styles.card}>
@@ -231,35 +231,44 @@ export function FearBehaviorSection({
             <Text style={styles.subtitle}>记录</Text>
           </View>
           <Text style={styles.description}>
-            每一条都是聊天里你自己说的。删掉就从你的记录里消失，所以先确认一次。
+            你可以修改行为的描述、分类和次数，也可以单独删除记录。
           </Text>
           {logs.map((log) => (
-            <RecordRow
-              accent="behavior"
-              body={log.note}
-              deleting={deleting}
-              key={log.id}
-              label={log.label}
-              onCancel={() => setPending(null)}
-              onConfirm={() => void remove({ kind: 'behavior', id: log.id })}
-              onRequest={() => setPending({ kind: 'behavior', id: log.id })}
-              pending={
-                pending?.kind === 'behavior' && pending.id === log.id
-              }
-              when={formatWhen(log.occurredAt)}
-            />
+            <View key={log.id} style={[styles.recordRow, styles.recordRowBehavior]}>
+              <View style={styles.beliefHead}>
+                <Text style={styles.rowLabel}>{log.label} · {log.count} 次</Text>
+                <Text style={styles.rowTag}>{formatWhen(log.occurredAt)}</Text>
+              </View>
+              {!!log.note && <Text style={styles.quoteText}>{log.note}</Text>}
+              <CardControls
+                label={log.label}
+                text={log.note ?? ''}
+                behavior={{ kind: log.kind, count: log.count, labels: BEHAVIOR_LABELS }}
+                onSave={async (text, kind, count) => {
+                  const updated = await api.correctFearBehaviorLog(log.id, { text, kind, count });
+                  setLogs(current => current.map(row => row.id === log.id ? updated : row));
+                  onChanged?.();
+                  await refreshSummary();
+                }}
+                onDelete={async () => {
+                  await api.deleteFearBehaviorLog(log.id);
+                  setLogs(current => current.filter(row => row.id !== log.id));
+                  onChanged?.();
+                  await refreshSummary();
+                }}
+              />
+            </View>
           ))}
           {events.map((event) => (
-            <RecordRow
-              accent="belief"
+            <BeliefRecordRow
               body={`「${event.quote}」`}
               deleting={deleting}
               key={event.id}
               label={event.label}
               onCancel={() => setPending(null)}
-              onConfirm={() => void remove({ kind: 'belief', id: event.id })}
-              onRequest={() => setPending({ kind: 'belief', id: event.id })}
-              pending={pending?.kind === 'belief' && pending.id === event.id}
+              onConfirm={() => void removeBelief(event.id)}
+              onRequest={() => setPending(event.id)}
+              pending={pending === event.id}
               when={formatWhen(event.detectedAt)}
             />
           ))}
@@ -280,7 +289,6 @@ export function FearBehaviorSection({
 }
 
 type RecordRowProps = {
-  accent: 'behavior' | 'belief';
   label: string;
   body: string | null;
   when: string;
@@ -291,8 +299,7 @@ type RecordRowProps = {
   onConfirm: () => void;
 };
 
-function RecordRow({
-  accent,
+function BeliefRecordRow({
   label,
   body,
   when,
@@ -303,12 +310,7 @@ function RecordRow({
   onConfirm,
 }: RecordRowProps) {
   return (
-    <View
-      style={[
-        styles.recordRow,
-        accent === 'behavior' ? styles.recordRowBehavior : styles.recordRowBelief,
-      ]}
-    >
+    <View style={[styles.recordRow, styles.recordRowBelief]}>
       <View style={styles.beliefHead}>
         <Text style={styles.rowLabel}>{label}</Text>
         <Text style={styles.rowTag}>{when}</Text>

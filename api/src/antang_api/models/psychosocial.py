@@ -23,6 +23,13 @@ class FearDiaryEntry(Base):
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
     chat_cards: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    # Server-only identities, never inferred from the current contents of a card.
+    card_ids: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+
+    @property
+    def has_linked_cards(self) -> bool:
+        return bool(self.card_ids)
+
     follow_up_task_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("proactive_care_tasks.id", ondelete="SET NULL"), unique=True
     )

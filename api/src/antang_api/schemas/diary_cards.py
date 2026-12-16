@@ -7,12 +7,31 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 Excerpt = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=400)]
 
 
-class DiaryAction(BaseModel):
+ActionKind = Literal[
+    "extra_check", "night_check", "comfort_meal", "exercise_avoidance",
+    "insulin_hold", "insulin_change",
+]
+
+
+class NodeCorrection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    original: Excerpt
+    text: Excerpt
+
+
+class ActionDescription(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
-    kind: Literal["extra_check", "night_check", "comfort_meal", "exercise_avoidance",
-                  "insulin_hold", "insulin_change"] | None = None
+
+
+class DiaryAction(ActionDescription):
+    kind: ActionKind | None = None
     count: int = Field(default=1, ge=1, le=50)
+
+
+class BehaviorCorrection(ActionDescription):
+    kind: ActionKind
+    count: int = Field(ge=1, le=50, strict=True)
 
 
 class DiaryCards(BaseModel):

@@ -1,19 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, View } from 'react-native';
 
 import type { ApiClient } from '../api/client';
 import type { CaseGraph } from '../api/types';
 import { colors, radii, spacing, typefaces } from '../ui/theme';
 
-/**
- * 他自己说过的念头与情绪（只读）。
- *
- * 这些条目是对话里他自己讲出来的原话，系统只做归位与连线，不推断、不写诊断。
- * 所以这里没有编辑和删除：要改，得他在对话里再说一次。
- *
- * 视觉上刻意不做成「一张张带标签的小卡」：分类靠左侧那道色条，行里只留他的原话，
- * 一句很小的灰字写清它是念头还是身上心里的感觉，说明压到卡片底部。
- */
+import { CardControls } from './CardControls';
 
 const THOUGHT_COLOR = '#8BA8A0';
 const FEELING_COLOR = '#7FA7C9';
@@ -28,17 +20,16 @@ function layerColor(layer: string): string {
 }
 
 export type CaseGraphSectionProps = {
-  api: Pick<ApiClient, 'getCaseGraph'>;
+  api: Pick<ApiClient, 'getCaseGraph' | 'correctCaseNode' | 'deleteCaseNode'>;
+  onChanged?: () => void;
 };
 
-export function CaseGraphSection({ api }: CaseGraphSectionProps) {
+export function CaseGraphSection({ api, onChanged }: CaseGraphSectionProps) {
   const [graph, setGraph] = useState<CaseGraph | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const mountedRef = useRef(true);
 
   useEffect(() => {
-    mountedRef.current = true;
     let active = true;
     void api
       .getCaseGraph()
@@ -57,7 +48,6 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
       });
     return () => {
       active = false;
-      mountedRef.current = false;
     };
   }, [api]);
 
@@ -72,13 +62,6 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
     <View style={styles.card}>
       <View style={styles.header}>
         <Text style={styles.title}>你和我说过的话</Text>
-        <View
-          accessibilityLabel="这些内容只能看，不能在这里改"
-          style={styles.lock}
-        >
-          <View style={styles.lockShackle} />
-          <View style={styles.lockBody} />
-        </View>
       </View>
       {loading ? <ActivityIndicator color={colors.primary} /> : null}
       {loadError !== null ? <Text style={styles.error}>{loadError}</Text> : null}
@@ -96,6 +79,25 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
               {node.kindLabel}
               {node.intensity === null ? '' : ` · 强度 ${node.intensity}/5`}
             </Text>
+            <CardControls label={node.kindLabel} text={node.text}
+              onSave={async (text) => {
+                await api.correctCaseNode(node.id, node.text, text);
+                setGraph(current => current && ({
+                  ...current,
+                  nodes: current.nodes.map(item => item.id === node.id ? { ...item, text } : item),
+                }));
+                onChanged?.();
+              }}
+              onDelete={async () => {
+                await api.deleteCaseNode(node.id);
+                setGraph(current => current && ({
+                  nodes: current.nodes.filter(item => item.id !== node.id),
+                  edges: current.edges.filter(edge =>
+                    edge.fromNodeId !== node.id && edge.toNodeId !== node.id),
+                }));
+                onChanged?.();
+              }}
+            />
           </View>
         </View>
       ))}
@@ -113,7 +115,7 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
       {hasNodes ? (
         <Text style={styles.legend}>灰绿是念头，浅蓝是身上和心里的感觉</Text>
       ) : null}
-      <Text style={styles.footnote}>想改，就在对话里再说一次</Text>
+      {hasNodes && <Text style={styles.footnote}>可以随时修改或删除卡片，原聊天会保留。</Text>}
     </View>
   );
 }
@@ -134,28 +136,6 @@ const styles = StyleSheet.create({
     color: colors.ink,
     fontFamily: typefaces.serif,
     fontSize: 18,
-  },
-  lock: {
-    alignItems: 'center',
-    justifyContent: 'flex-end',
-    paddingBottom: 2,
-  },
-  lockShackle: {
-    borderBottomWidth: 0,
-    borderColor: colors.muted,
-    borderTopLeftRadius: 5,
-    borderTopRightRadius: 5,
-    borderWidth: 1.5,
-    height: 7,
-    width: 9,
-  },
-  lockBody: {
-    borderColor: colors.muted,
-    borderRadius: 2,
-    borderWidth: 1.5,
-    height: 9,
-    marginTop: -1,
-    width: 14,
   },
   empty: {
     color: colors.muted,
