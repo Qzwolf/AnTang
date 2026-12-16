@@ -32,6 +32,8 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { DiaryFollowUp } from '../psychosocial/DiaryFollowUp';
+import { ChatDiaryCard } from '../psychosocial/ChatDiaryCard';
 import { ApiClient, ApiError, errorMessage, type LiveHeartRateReading } from '../api/client';
 import type {
   ChatAttachment,
@@ -854,6 +856,15 @@ function ChatScreenContent({
               </View>
             ) : null}
             {activity === null ? null : <ActivityStatus phase={activity} />}
+            {assistant && message.diaryProposal && <ChatDiaryCard key={message.id} api={api}
+              proposal={message.diaryProposal}
+              onSaved={entryId => dispatch({ type: 'close-diary', id: message.id, entryId })}
+              onClose={() => dispatch({ type: 'close-diary', id: message.id })} />}
+            {assistant && message.diaryEntryId && <View style={{ padding: 14, borderRadius: 16, backgroundColor: colors.paper }}>
+              <Text style={{ color: colors.primaryPressed, fontWeight: '600' }}>已保存到心理 · 担心日记</Text>
+              <DiaryFollowUp api={api} id={message.diaryEntryId}
+                onClose={() => dispatch({ type: 'close-diary', id: message.id })} />
+            </View>}
           </View>
         </View>
       </>

@@ -12,6 +12,7 @@ function diaryApi() {
     getFearDiary: jest.fn().mockResolvedValue([]),
     saveFearDiary: jest.fn().mockResolvedValue({}),
     deleteFearDiary: jest.fn().mockResolvedValue(undefined),
+    bookDiaryFollowUp: jest.fn(), cancelDiaryFollowUp: jest.fn(), completeChatReflection: jest.fn(),
     reviewFearDiary: jest.fn(),
     getCaseGraph: jest.fn().mockResolvedValue({ nodes: [], edges: [] }),
     getBeliefEvents: jest.fn().mockResolvedValue([]),
@@ -215,4 +216,30 @@ test('分步回顾遇到当前风险后立即暂停，未确认的内容不自�
   expect(tree.root.findAllByProps({ accessibilityLabel: '确认保存这次回顾' })).toHaveLength(0);
   expect(api.saveFearDiary).not.toHaveBeenCalled();
   await tap('关闭');
+});
+
+test('从聊天卡片回顾同一件事，补写结果时沿用原日记', async () => {
+  await tap('离开日记');
+  const item = { id: 'my-entry', note: '昨晚', created_at: new Date().toISOString(),
+    chat_cards: { situation: '昨晚', thought: '担心走到一半血糖低', feeling: '紧张',
+      actions: [{ text: '没去散步', kind: 'exercise_avoidance', count: 1 }] } };
+  api.getFearDiary.mockResolvedValue([item]);
+  api.completeChatReflection.mockResolvedValue(item);
+  await tap('查看已保存的日记');
+  await tap('继续回顾这件事');
+  expect(control('当时发生了什么').props.value).toBe('昨晚');
+  expect(control('当时的念头').props.value).toBe('担心走到一半血糖低');
+  expect(control('我的感受（选填）').props.value).toBe('紧张');
+  expect(control('我的行动（选填）').props.value).toBe('没去散步');
+  await tap('下一步');
+  await write('实际发生的事（选填）', '后来和朋友聊了聊');
+  await tap('下一步');
+  await tap('确认保存这次回顾');
+  expect(api.completeChatReflection).toHaveBeenCalledWith('my-entry', {
+    note: '昨晚', reflection: { thought: '担心走到一半血糖低', feeling: '紧张', action: '没去散步',
+      outcome: '后来和朋友聊了聊', perspective: null },
+  });
+  expect(api.reviewFearDiary).not.toHaveBeenCalled();
+  expect(api.saveFearDiary).not.toHaveBeenCalled();
+  expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
 });

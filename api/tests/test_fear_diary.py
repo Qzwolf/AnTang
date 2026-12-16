@@ -130,3 +130,104 @@ async def test_reflection_is_optional_private_and_separate_from_cgm(client, monk
     assert export["fear_diary_entries"][0]["reflection"] == body["reflection"]
     await client.delete(entry, headers=owner)
     assert (await client.get(path, headers=owner)).json() == []
+
+
+async def test_chat_confirmation_is_owned_editable_and_idempotent(client, db_session):
+    from sqlalchemy import select
+    from antang_api.models import (Message, MessageRole, MessageStatus, User, GraphNode,
+                                   FearBehaviorLog, ProactiveCareTask)
+    from datetime import datetime, timezone
+
+    other = await patient(client)
+    # Create a fresh known account, without reading any live user data.
+    name = "card_" + uuid4().hex[:12]
+    response = await client.post("/api/v1/auth/register", json={
+        "username": name, "password": "correct-password", "consent_accepted": True,
+    })
+    owner = {"Authorization": "Bearer " + response.json()["access_token"]}
+    uid = await db_session.scalar(select(User.id).where(User.username == name))
+    msg = Message(user_id=uid, role=MessageRole.USER, status=MessageStatus.COMPLETED,
+                  content="昨晚我怕出门会低血糖，很紧张，取消了散步。",
+                  completed_at=datetime.now(timezone.utc))
+    db_session.add(msg)
+    await db_session.commit()
+    path = "/api/v1/fear-diary/from-chat/" + str(msg.id)
+    body = {"situation": "昨晚", "thought": "我担心路上血糖会低", "feeling": "有点紧张",
+            "actions": [{"kind": "exercise_avoidance", "text": "取消了散步"}]}
+    assert (await client.put(path, headers=other, json=body)).status_code == 404
+    assert (await client.put(path, headers=owner, json={})).status_code == 422
+    assert (await client.get("/api/v1/fear-diary", headers=owner)).json() == []
+    for _ in range(2):
+        result = await client.put(path, headers=owner, json=body)
+        assert result.status_code == 200, result.text
+        assert result.json()["chat_cards"]["feeling"] == "有点紧张"
+    assert (await client.put(path, headers=owner, json={"feeling": "不同内容"})).status_code == 409
+    nodes = (await db_session.scalars(select(GraphNode).where(GraphNode.user_id == uid))).all()
+    assert sorted((n.layer, n.text) for n in nodes) == [
+        ("affective", "有点紧张"), ("cognitive", "我担心路上血糖会低")]
+    actions = (await db_session.scalars(select(FearBehaviorLog).where(FearBehaviorLog.user_id == uid))).all()
+    assert [a.note for a in actions] == ["取消了散步"]
+    assert not await db_session.scalar(select(ProactiveCareTask).where(ProactiveCareTask.user_id == uid))
+    listed = (await client.get("/api/v1/fear-diary", headers=owner)).json()
+    assert len(listed) == 1 and listed[0]["follow_up"] is None
+    route = "/api/v1/fear-diary/" + str(msg.id) + "/reflection"
+    reflection = {"note": "昨晚", "reflection": {
+        "thought": "我担心路上血糖会低", "outcome": "后来和朋友聊了聊。"}}
+    assert (await client.put(route, headers=other, json=reflection)).status_code == 404
+    for _ in range(2):
+        assert (await client.put(route, headers=owner, json=reflection)).status_code == 200
+    listed = (await client.get("/api/v1/fear-diary", headers=owner)).json()
+    assert len(listed) == 1 and listed[0]["reflection"]["outcome"] == "后来和朋友聊了聊。"
+    assert listed[0]["chat_cards"]["feeling"] == "有点紧张"
+
+
+async def test_one_optional_follow_up_can_be_cancelled_or_removed_with_entry(client, db_session):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import select
+    from antang_api.models import ProactiveCareTask, ProactiveCareTaskStatus, ProactiveCareTaskKind
+
+    owner, other = await patient(client), await patient(client)
+    path = "/api/v1/fear-diary"
+    entry = path + "/" + str(uuid4())
+    follow = entry + "/follow-up"
+    await client.put(entry, headers=owner, json={"note": "昨晚的小事"})
+    now = datetime.now(timezone.utc)
+    body = {"due_at": (now + timedelta(days=1)).isoformat()}
+    assert (await client.put(follow, headers=other, json=body)).status_code == 404
+    for bad in (now.isoformat(), "2031-12-31T14:00:00"):
+        assert (await client.put(follow, headers=owner, json={"due_at": bad})).status_code == 422
+    for _ in range(2):
+        response = await client.put(follow, headers=owner, json=body)
+        assert response.status_code == 200 and response.json()["status"] == "scheduled"
+    different = {"due_at": (now + timedelta(days=3)).isoformat()}
+    assert (await client.put(follow, headers=owner, json=different)).status_code == 409
+    query = select(ProactiveCareTask).where(
+        ProactiveCareTask.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP,
+        ProactiveCareTask.status == ProactiveCareTaskStatus.SCHEDULED,
+    )
+    assert len((await db_session.scalars(query)).all()) == 1
+    assert (await client.get(path, headers=owner)).json()[0]["follow_up"]["status"] == "scheduled"
+    assert (await client.delete(follow, headers=other)).status_code == 404
+    assert (await client.delete(follow, headers=owner)).status_code == 204
+    assert (await client.get(path, headers=owner)).json()[0]["follow_up"] is None
+    assert await db_session.scalar(query) is None
+    assert (await client.put(follow, headers=owner, json=body)).status_code == 200
+    assert (await client.delete(entry, headers=owner)).status_code == 204
+    assert await db_session.scalar(query) is None
+
+
+async def test_paused_user_can_keep_a_diary_but_cannot_book(client):
+    headers = await patient(client)
+    settings = "/api/v1/proactive-care/settings"
+    result = await client.put(settings, headers=headers, json={
+        "psychological_contacts_paused": True, "psychological_signals_enabled": True,
+        "routine_cadence": "disabled", "plan_follow_up_enabled": True,
+        "health_events_enabled": False, "timezone": "Asia/Shanghai",
+        "quiet_hours_start": "22:00", "quiet_hours_end": "08:00",
+        "health_notification_preview_enabled": False,
+    })
+    assert result.json()["psychological_signals_enabled"] is True
+    path = "/api/v1/fear-diary/" + str(uuid4())
+    assert (await client.put(path, headers=headers, json={"note": "今天的担心"})).status_code == 200
+    result = await client.put(path + "/follow-up", headers=headers, json={"due_at": "2099-01-01T09:00:00+08:00"})
+    assert result.status_code == 409

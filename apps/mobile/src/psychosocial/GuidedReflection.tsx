@@ -4,7 +4,7 @@ import {
 } from 'react-native';
 
 import { errorMessage, type ApiClient } from '../api/client';
-import type { DiaryDraft, Reflection } from '../api/fear-diary';
+import type { DiaryCards, DiaryDraft, Reflection } from '../api/fear-diary';
 import { formatEventTime } from '../ui/event-time-field';
 import { colors, radii, spacing } from '../ui/theme';
 import { accent, DiaryIcon, DiaryLandscape } from './DiaryVisuals';
@@ -15,6 +15,7 @@ type Card = { text: string; detail: string };
 type ReflectionApi = Pick<ApiClient, 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs' | 'reviewFearDiary'>;
 type Props = {
   api: ReflectionApi;
+  initialCards?: DiaryCards | null;
   note: string;
   setNote: (text: string) => void;
   onClose: () => void;
@@ -119,10 +120,14 @@ function Memory({ label, text }: { label: string; text: string }) {
   </View>;
 }
 
-export function GuidedReflection({ api, note, setNote, onClose, onSafety, onSave, saving, error, history }: Props) {
+export function GuidedReflection({ api, initialCards, note, setNote, onClose, onSafety, onSave, saving, error, history }: Props) {
   const [step, setStep] = useState(0);
   const [picker, setPicker] = useState<CardField | null>(null);
-  const [draft, setDraft] = useState({ thought: '', feeling: '', action: '', outcome: '', perspective: '' });
+  const [draft, setDraft] = useState(() => ({
+    thought: initialCards?.thought ?? '', feeling: initialCards?.feeling ?? '',
+    action: initialCards?.actions.map(item => item.text).join('；') ?? '',
+    outcome: '', perspective: '',
+  }));
   const [question, setQuestion] = useState('');
   const [aiStatus, setAiStatus] = useState<'idle' | 'busy' | 'asked' | 'stopped' | 'failed'>('idle');
   const requestId = useRef(0);
@@ -245,7 +250,8 @@ export function GuidedReflection({ api, note, setNote, onClose, onSafety, onSave
           </View>
           <Field label="留给自己的一句话（选填）" value={draft.perspective} disabled={saving}
             placeholder="现在回头看，我想对自己说……" onChange={(text) => change('perspective', text)} />
-          <Text style={s.hint}>确认后，三步中填写的文字会一起保存到你的账号。</Text>
+          <Text style={s.hint}>{initialCards ? '确认后，回顾会保存在原来那条日记里。单独的心理卡片保持原样。' :
+            '确认后，三步中填写的文字会一起保存到你的账号。'}</Text>
         </>}
         {!!error && <Text accessibilityLiveRegion="polite" style={s.hint}>{error}</Text>}
       </>}

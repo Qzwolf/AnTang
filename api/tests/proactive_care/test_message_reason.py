@@ -48,14 +48,23 @@ def test_a_routine_check_in_in_the_deep_night_does_not_pretend_we_chat_then():
     assert reason == ROUTINE_REASON
 
 
-def test_a_plan_follow_up_reminds_him_of_the_promise_not_of_us():
+def test_a_plan_follow_up_names_the_agreed_day():
     due = local(2026, 11, 5, 20, 0)
     reason = message_reason(
         task(ProactiveCareTaskKind.PLAN_FOLLOW_UP, due_at=due),
         now=local(2026, 11, 5, 20, 5),
     )
 
-    assert reason == "你答应过今天回来说一声"
+    assert reason == "我们约好今天再聊这件事"
+
+
+def test_a_plan_with_no_date_describes_the_agreement_without_guessing_a_day():
+    reason = message_reason(
+        task(ProactiveCareTaskKind.PLAN_FOLLOW_UP),
+        now=local(2026, 11, 5, 20, 5),
+    )
+
+    assert reason == "我们约好再聊这件事"
 
 
 def test_a_heart_rate_event_says_when_it_happened():

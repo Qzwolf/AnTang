@@ -23,7 +23,7 @@ type Props = {
     | "getFearDiary"
     | "reviewFearDiary"
     | "saveFearDiary"
-    | "deleteFearDiary"
+    | "deleteFearDiary" | "completeChatReflection" | "bookDiaryFollowUp" | "cancelDiaryFollowUp"
     | "getCgmSamples"
     | "deleteFearBehaviorLog"
     | "deleteBeliefEvent"

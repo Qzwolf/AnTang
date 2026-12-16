@@ -287,7 +287,7 @@ describe('PsychosocialSection', () => {
     const tree = await render(api);
 
     const text = treeText(tree);
-    expect(text).toContain('每周主动联系你约 4 次');
+    expect(text).toContain('自评建议每 7 天最多联系 4 次');
     expect(text).toContain('上次填写：2026-10-31');
     // 不向用户复述分数或量表名。
     expect(text).not.toContain('HFS');

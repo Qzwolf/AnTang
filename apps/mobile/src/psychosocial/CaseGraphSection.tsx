@@ -84,7 +84,7 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
       {loadError !== null ? <Text style={styles.error}>{loadError}</Text> : null}
       {!loading && loadError === null && !hasNodes ? (
         <Text style={styles.empty}>
-          还没有记下什么。你讲过的念头和感受，会一条条记在这里。
+          还没有记下什么。即使当时没测血糖，也可以在聊天里说说你担心什么，比如「我怕今晚睡着后血糖会低」。
         </Text>
       ) : null}
       {graph?.nodes.map((node) => (
@@ -101,7 +101,7 @@ export function CaseGraphSection({ api }: CaseGraphSectionProps) {
       ))}
       {graph !== null && graph.edges.length > 0 ? (
         <View style={styles.edgeBlock}>
-          <Text style={styles.edgeLabel}>他讲清的因果</Text>
+          <Text style={styles.edgeLabel}>你说过的联系</Text>
           {graph.edges.map((edge) => (
             <Text key={`${edge.fromNodeId}-${edge.toNodeId}`} style={styles.edgeText}>
               {textOf(edge.fromNodeId)} → {edge.relationLabel} →{' '}

@@ -7,10 +7,12 @@ import type { DiaryDraft, DiaryEntry, DiaryQuestion } from '../api/fear-diary';
 import type { CgmSample } from '../api/types';
 import { colors, radii, spacing } from '../ui/theme';
 import { formatEventTime } from '../ui/event-time-field';
+import { DiaryCardSummary } from './ChatDiaryCard';
+import { DiaryFollowUp } from './DiaryFollowUp';
 import { GuidedReflection } from './GuidedReflection';
 import { accent, DiaryIcon, DiaryLandscape, ReflectionSummary } from './DiaryVisuals';
 
-type DiaryApi = Pick<ApiClient, 'getFearDiary' | 'saveFearDiary' | 'deleteFearDiary' | 'reviewFearDiary' | 'getCgmSamples' | 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs'>;
+type DiaryApi = Pick<ApiClient, 'getFearDiary' | 'saveFearDiary' | 'deleteFearDiary' | 'completeChatReflection' | 'bookDiaryFollowUp' | 'cancelDiaryFollowUp' | 'reviewFearDiary' | 'getCgmSamples' | 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs'>;
 type Mode = 'plain' | 'guided';
 type Props = { api: DiaryApi; onOpenChat: () => void };
 type Question = { question: DiaryQuestion; text: string };
@@ -91,12 +93,13 @@ function HistorySamples({ api }: { api: DiaryApi }) {
   </View>;
 }
 
-function DiaryEditor({ api, mode, onClose, onOpenChat, onSaved }: Props & {
+function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved }: Props & {
   mode: Mode;
+  origin?: DiaryEntry;
   onClose: () => void; onSaved: () => void;
 }) {
-  const [id] = useState(() => randomUUID());
-  const [note, setNote] = useState('');
+  const [id] = useState(() => origin?.id ?? randomUUID());
+  const [note, setNote] = useState(origin?.chat_cards?.situation ?? '');
   const [ask, setAsk] = useState<Question | null>(null);
   const [answer, setAnswer] = useState('');
   const [summary, setSummary] = useState<string | null>(null);
@@ -153,7 +156,8 @@ function DiaryEditor({ api, mode, onClose, onOpenChat, onSaved }: Props & {
     const stamp = ++generation.current;
     inFlight.current = true; setBusy('save'); setError('');
     try {
-      await api.saveFearDiary(id, draft);
+      if (origin) await api.completeChatReflection(id, draft);
+      else await api.saveFearDiary(id, draft);
       if (generation.current === stamp) onSaved();
     } catch (reason) {
       if (generation.current === stamp) setError(errorMessage(reason));
@@ -164,7 +168,7 @@ function DiaryEditor({ api, mode, onClose, onOpenChat, onSaved }: Props & {
   if (mode === 'guided' && !safety) {
     return <Modal visible onRequestClose={close} presentationStyle="pageSheet">
       <SafeAreaView style={s.screen}>
-        <GuidedReflection api={api} note={note} setNote={setNote} onClose={close}
+        <GuidedReflection api={api} initialCards={origin?.chat_cards} note={note} setNote={setNote} onClose={close}
           onSafety={stopForSafety} saving={busy === 'save'} error={error}
           onSave={(draft) => void persist(draft)} history={<HistorySamples api={api} />} />
       </SafeAreaView>
@@ -215,7 +219,7 @@ function DiaryEditor({ api, mode, onClose, onOpenChat, onSaved }: Props & {
 }
 
 export function FearDiary({ api, onOpenChat }: Props) {
-  const [editing, setEditing] = useState<Mode | null>(null);
+  const [editing, setEditing] = useState<Mode | DiaryEntry | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -270,17 +274,22 @@ export function FearDiary({ api, onOpenChat }: Props) {
       {loading ? <Text>正在读取…</Text> : entries.map((entry) => <View style={s.entry} key={entry.id}>
         <Text style={s.historyLabel}>{entry.reflection ? '我的回顾' : '我的日记'}　{formatEventTime(new Date(entry.created_at))}</Text>
         {entry.reflection ? <ReflectionSummary note={entry.note} reflection={entry.reflection} /> :
+          entry.chat_cards ? <DiaryCardSummary cards={entry.chat_cards} /> :
           <Text selectable style={s.note}>{entry.note}</Text>}
         {entry.answer && <Text selectable>我的补充　{entry.answer}</Text>}
         {entry.summary && <Text selectable>我确认的回顾　{entry.summary}</Text>}
+        {entry.chat_cards && !entry.reflection && <Button label="继续回顾这件事"
+          disabled={pending !== null} onPress={() => setEditing(entry)} />}
+        <DiaryFollowUp api={api} id={entry.id} initial={entry.follow_up} />
         <Pressable accessibilityRole="button" accessibilityLabel="删除这条日记" style={s.remove}
-          disabled={pending !== null} onPress={() => Alert.alert('删除这条日记？', '原话和回顾会一起删除。', [
+          disabled={pending !== null} onPress={() => Alert.alert('删除这条日记？', '日记和待发回访会一起删除，原聊天和独立的心理卡片会保留。', [
           { text: '保留', style: 'cancel' }, { text: '删除', style: 'destructive', onPress: () => void remove(entry.id) },
         ])}><Text style={s.removeText}>删除这条日记</Text></Pressable>
       </View>)}
       {!loading && !error && !entries.length && <Text style={s.hint}>还没有保存日记。</Text>}
     </>}
-    {editing && <DiaryEditor mode={editing} api={api} onClose={() => setEditing(null)}
+    {editing && <DiaryEditor mode={typeof editing === 'string' ? editing : 'guided'}
+      origin={typeof editing === 'string' ? undefined : editing} api={api} onClose={() => setEditing(null)}
       onOpenChat={() => { setEditing(null); onOpenChat(); }}
       onSaved={() => { setEditing(null); void load(); }} />}
   </View>;

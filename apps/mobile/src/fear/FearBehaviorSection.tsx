@@ -19,9 +19,7 @@ import { colors, radii, spacing, typefaces } from '../ui/theme';
 /**
  * 行为与担心：把聊天里自然说出来的行为和念头摊开给自己看。
  *
- * 这一页没有输入框——数据全部来自对话本身（模型调用 `log_fear_behavior` /
- * `record_hypoglycemia_belief` 时落库），因为让患者每天手动打卡的行为数据几乎一定
- * 会断更，而「又测了一次」「今晚不敢跑步」这类话本来就会在对话里出现。
+ * 新聊天只在用户确认草稿后保存已分类行为。历史信念仍可查看和撤回。
  *
  * 不显示分数、不给分级、不下判断：显性量表分在「沟通方式」那一页，这里只呈现
  * 次数与原话，两者的对照说明由后端给出（`discrepancyNote`），并且明确写成
@@ -164,14 +162,14 @@ export function FearBehaviorSection({
         <Text style={styles.errorText}>{loadError}</Text>
       ) : mode === 'records' || summary === null ? null : isEmpty(summary) ? (
         <Text style={styles.description}>
-          还没有记录。聊天时顺口提到的「刚才又测了一次」「今晚不敢跑步」这类事，糖糖会记在这里，下次就记得了。
+          还没有记录。在聊天草稿中确认保存后，已分类的行为会显示在这里。
         </Text>
       ) : (
         <View>
           {mode === 'all' ? (
             <>
               <Text style={styles.description}>
-                {mentionSentence(summary)}这些是聊天里顺口提到的，不是量表，也不打分。
+                {mentionSentence(summary)}这里汇总的是你的记录，不是量表，也不打分。
               </Text>
 
               {/* 行为改成可换行的小标签：原来是「标签 ─ 次数」两列，次数撤掉后

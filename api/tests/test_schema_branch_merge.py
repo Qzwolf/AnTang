@@ -31,7 +31,9 @@ async def upgrade_database(url: str, revision: str) -> None:
     assert result.returncode == 0, (result.stdout + result.stderr).decode(errors="replace")
 
 
-@pytest.mark.parametrize("parent", ["k48e9f1a6b52", "q64b9d6e0c83"])
+@pytest.mark.parametrize(
+    "parent", ["k48e9f1a6b52", "q64b9d6e0c83", "a7d8e9f0a1b2", "y5b6c7d8e9f0", "local_diary"]
+)
 async def test_existing_local_and_server_branches_upgrade_without_losing_users(parent):
     # The outer test runner already supplied a temporary test database. Never run
     # this migration rehearsal through a development or production connection.
@@ -48,7 +50,9 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
     async with admin.connect() as connection:
         await connection.execute(text(f'CREATE DATABASE "{name}"'))
     try:
-        await upgrade_database(url, parent)
+        has_diary = parent in {"a7d8e9f0a1b2", "local_diary"}
+        has_pause = parent in {"y5b6c7d8e9f0", "local_diary"}
+        await upgrade_database(url, "a7d8e9f0a1b2" if has_diary else parent)
         async with database.begin() as connection:
             await connection.execute(
                 text(
@@ -57,6 +61,26 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
                 ),
                 {"id": user_id},
             )
+            if parent == "local_diary":
+                # Local a7 used to include the pause migration in its ancestry.
+                await connection.execute(text(
+                    "ALTER TABLE proactive_care_settings "
+                    "ADD COLUMN psychological_contacts_paused boolean NOT NULL DEFAULT false, "
+                    "ADD COLUMN last_psychological_pause_at timestamptz"
+                ))
+            if has_diary:
+                await connection.execute(text(
+                    "INSERT INTO fear_diary_entries (user_id, id, note) VALUES (:id, :id, 'original')"
+                ), {"id": user_id})
+            if has_diary or has_pause:
+                await connection.execute(text(
+                    "INSERT INTO proactive_care_settings (user_id) VALUES (:id)"
+                ), {"id": user_id})
+            if has_pause:
+                await connection.execute(text(
+                    "UPDATE proactive_care_settings SET psychological_contacts_paused = true, "
+                    "last_psychological_pause_at = now() WHERE user_id = :id"
+                ), {"id": user_id})
             if parent == "k48e9f1a6b52":
                 await connection.execute(
                     text(
@@ -78,11 +102,23 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
                 lambda sync: set(inspect(sync).get_table_names())
             )
             assert set(Base.metadata.tables) <= tables
+            if has_diary:
+                diary = (await connection.execute(text(
+                    "SELECT note, chat_cards, follow_up_task_id FROM fear_diary_entries WHERE user_id=:id"
+                ), {"id": user_id})).one()
+                assert tuple(diary) == ("original", None, None)
+            if has_diary or has_pause:
+                prefs = (await connection.execute(text(
+                    "SELECT psychological_contacts_paused, "
+                    "last_psychological_pause_at IS NOT NULL, psychological_signals_enabled "
+                    "FROM proactive_care_settings WHERE user_id=:id"
+                ), {"id": user_id})).one()
+                assert tuple(prefs) == (has_pause, has_pause, False)
             assert (
                 await connection.execute(
                     text("SELECT version_num FROM alembic_version")
                 )
-            ).scalar_one() == "a7d8e9f0a1b2"
+            ).scalar_one() == "b8e9f0a1b2c3"
     finally:
         await database.dispose()
         async with admin.connect() as connection:
@@ -92,7 +128,7 @@ async def test_existing_local_and_server_branches_upgrade_without_losing_users(p
 
 def test_unified_schema_has_one_head():
     config = Config(str(API / "alembic.ini"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["a7d8e9f0a1b2"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["b8e9f0a1b2c3"]
 
 
 async def test_personal_glucose_sources_survive_the_team_branch_upgrade():

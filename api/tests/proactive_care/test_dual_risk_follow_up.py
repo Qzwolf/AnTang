@@ -61,7 +61,7 @@ async def _create_user(prefix: str, *, health_events: bool = True) -> UUID:
         session.add(
             ProactiveCareSettings(
                 user_id=user.id,
-                health_events_enabled=health_events,
+                psychological_signals_enabled=health_events,
                 quiet_hours_start=time(0, 0),
                 quiet_hours_end=time(0, 0),
             )

@@ -30,8 +30,8 @@ from antang_api.routers.patient_access import router as patient_access_router
 from antang_api.routers.proactive_care import router as proactive_care_router
 from antang_api.routers.voice import router as voice_router
 from antang_api.settings import settings
+from antang_api.tools.diary_cards import propose_diary_cards
 from antang_api.tools import (
-    build_behavior_tools,
     build_care_plan_tool,
     build_case_graph_tools,
     build_dual_risk_tool,
@@ -105,8 +105,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     session_factory=session_factory,
                 )
                 care_plan_tool = build_care_plan_tool(session_factory)
-                behavior_tools = build_behavior_tools(session_factory)
-                case_graph_tools = build_case_graph_tools(session_factory)
+                # Only read historical cards. Chat now proposes edits instead of writing them.
+                _, _, read_case_graph = build_case_graph_tools(session_factory)
                 dual_risk_tool = build_dual_risk_tool(session_factory)
                 record_tools = build_record_tools(session_factory)
                 activity_tools = build_activity_tools(session_factory)
@@ -134,8 +134,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     glucose_write_tool,
                     glucose_report_tool,
                     glucose_report_delete_tool,
-                    *behavior_tools,
-                    *case_graph_tools,
+                    propose_diary_cards,
+                    read_case_graph,
                     dual_risk_tool,
                     *activity_tools,
                     *record_tools,

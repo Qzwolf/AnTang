@@ -22,6 +22,10 @@ class FearDiaryEntry(Base):
 
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    chat_cards: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    follow_up_task_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("proactive_care_tasks.id", ondelete="SET NULL"), unique=True
+    )
     note: Mapped[str] = mapped_column(String(2000))
     question: Mapped[str | None] = mapped_column(String(128))
     answer: Mapped[str | None] = mapped_column(String(2000))

@@ -417,3 +417,21 @@ describe('chatReducer', () => {
     expect(state.pendingRequestId).toBe(clientId);
   });
 });
+
+test('keeps the proposal on its assistant turn and never revives a dismissed draft', () => {
+  const started = chatReducer(startedState(), { type: 'stream-event', event: {
+    type: 'message_started', userMessageId: userId, assistantMessageId: assistantId, runId,
+  } });
+  const diaryProposal = { source_message_id: userId, situation: null, thought: null, feeling: '紧张', actions: [] };
+  const completed = chatReducer(started, { type: 'stream-event', event: {
+    type: 'message_completed', inputTokens: 1, outputTokens: 1, sources: [], diaryProposal,
+  } });
+  expect(completed.messages[1].diaryProposal).toEqual(diaryProposal);
+  const dismissed = chatReducer(completed, { type: 'close-diary', id: assistantId });
+  expect(dismissed.messages[1].diaryProposal).toBeUndefined();
+  expect(dismissed.messages[0].content).toBe(started.messages[0].content);
+  const saved = chatReducer(completed, { type: 'close-diary', id: assistantId, entryId: userId });
+  const refreshed = chatReducer(saved, { type: 'history-merged', messages: dismissed.messages });
+  expect(refreshed.messages[1].diaryProposal).toBeUndefined();
+  expect(refreshed.messages[1].diaryEntryId).toBe(userId);
+});

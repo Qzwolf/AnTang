@@ -1,3 +1,5 @@
+import { parseCards, type ChatDiaryProposal } from './fear-diary';
+
 export type User = {
   id: string;
   username: string;
@@ -77,6 +79,8 @@ export type ChatAttachment = {
 };
 
 export type ChatMessage = {
+  diaryEntryId?: string;
+  diaryProposal?: ChatDiaryProposal;
   id: string;
   clientMessageId: string | null;
   role: MessageRole;
@@ -100,7 +104,9 @@ export type ProactiveCareNotificationData = {
     | "routine_check_in"
     | "plan_follow_up"
     | "health_event"
-    | "behavior_signal";
+    | "behavior_signal"
+    | "dual_risk_follow_up"
+    | "diary_follow_up";
   messageId: string;
   deliveryId: string;
 };
@@ -112,6 +118,9 @@ export type RoutineCareCadence =
   | "weekly";
 
 export type ProactiveCareSettings = {
+  psychologicalSignalsEnabled?: boolean;
+  psychologicalContactsPaused?: boolean;
+  upcomingPlans?: { id: string; summary: string; followUpAt: string; revision: number }[];
   routineCadence: RoutineCareCadence;
   planFollowUpEnabled: boolean;
   healthEventsEnabled: boolean;
@@ -119,7 +128,7 @@ export type ProactiveCareSettings = {
   quietHoursStart: string;
   quietHoursEnd: string;
   healthNotificationPreviewEnabled: boolean;
-  /** 本周已经主动联系过几次（服务端按自然周算）。 */
+  /** 过去连续七天已发起的联系。 */
   weeklyContactCount: number;
   /** 每周上限（生效值）：患者自己定的，或者按量表算的。 */
   weeklyContactLimit: number | null;
@@ -134,6 +143,8 @@ export type ProactiveCareSettings = {
 
 /** 用户可以改的部分；次数与自动暂停是服务端算出来的，提交时不带。 */
 export type ProactiveCareSettingsInput = {
+  psychologicalSignalsEnabled?: boolean;
+  psychologicalContactsPaused?: boolean;
   routineCadence: RoutineCareCadence;
   planFollowUpEnabled: boolean;
   healthEventsEnabled: boolean;
@@ -491,6 +502,7 @@ export type AgentActivityEvent = {
 };
 
 export type MessageCompletedEvent = {
+  diaryProposal?: ChatDiaryProposal;
   type: "message_completed";
   inputTokens: number;
   outputTokens: number;
@@ -940,7 +952,7 @@ export function parseProactiveCareNotificationData(
   const data = objectValue(value, "notification");
   const kind = stringValue(data.kind, "notification.kind");
   if (
-    !["routine_check_in", "plan_follow_up", "health_event", "behavior_signal"].includes(
+    !["routine_check_in", "plan_follow_up", "health_event", "behavior_signal", "dual_risk_follow_up", "diary_follow_up"].includes(
       kind,
     )
   ) {
@@ -966,6 +978,19 @@ export function parseProactiveCareSettings(
   }
   return {
     routineCadence: cadence as RoutineCareCadence,
+    psychologicalSignalsEnabled: data.psychological_signals_enabled === undefined
+      ? undefined : booleanValue(data.psychological_signals_enabled, "care settings.psychological_signals_enabled"),
+    psychologicalContactsPaused: data.psychological_contacts_paused === undefined
+      ? undefined : booleanValue(data.psychological_contacts_paused, "care settings.psychological_contacts_paused"),
+    upcomingPlans: Array.isArray(data.upcoming_plans) ? data.upcoming_plans.map((value: unknown) => {
+      const plan = objectValue(value, "care plan");
+      return {
+        id: stringValue(plan.id, "care plan.id"),
+        summary: stringValue(plan.summary, "care plan.summary"),
+        followUpAt: zonedDateTimeValue(plan.follow_up_at, "care plan.follow_up_at"),
+        revision: integerValue(plan.revision, "care plan.revision"),
+      };
+    }) : undefined,
     planFollowUpEnabled: booleanValue(
       data.plan_follow_up_enabled,
       "care settings.plan_follow_up_enabled",
@@ -2133,6 +2158,12 @@ export function parseChatStreamEvent(value: unknown): ChatStreamEvent {
     case "message_completed":
       return {
         type,
+        ...(data.diary_proposal == null ? {} : {
+          diaryProposal: {
+            ...parseCards(data.diary_proposal),
+            source_message_id: uuidValue(objectValue(data.diary_proposal, "diary_proposal").source_message_id, "source_message_id"),
+          },
+        }),
         inputTokens: integerValue(data.input_tokens, "input_tokens"),
         outputTokens: integerValue(data.output_tokens, "output_tokens"),
         sources: parseSources(data.sources, "sources"),

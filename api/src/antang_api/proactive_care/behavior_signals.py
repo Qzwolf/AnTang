@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.models import FearBehaviorLog, GlucoseReading
@@ -195,14 +195,16 @@ async def behavior_signals(
     skipped = list(
         (
             await session.scalars(
-                select(FearBehaviorLog.occurred_at).where(
+                # One chat turn can contain multiple descriptions of the same event.
+                # Older, independently entered records may have no source message.
+                select(func.max(FearBehaviorLog.occurred_at)).where(
                     FearBehaviorLog.user_id == user_id,
                     FearBehaviorLog.kind == "exercise_avoidance",
                     FearBehaviorLog.deleted_at.is_(None),
                     FearBehaviorLog.occurred_at
                     >= _since(moment, EXERCISE_AVOIDANCE_LOOKBACK),
                     FearBehaviorLog.occurred_at <= moment,
-                )
+                ).group_by(func.coalesce(FearBehaviorLog.source_message_id, FearBehaviorLog.id))
             )
         ).all()
     )

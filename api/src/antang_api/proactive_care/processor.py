@@ -76,8 +76,10 @@ from antang_api.proactive_care.heart_rate_shadow import (
     HeartRateShadowResult,
     evaluate_heart_rate_shadow,
 )
+from antang_api.models.psychosocial import FearDiaryEntry
 from antang_api.proactive_care.actions import suggested_action
 from antang_api.proactive_care.quota import weekly_quota
+from antang_api.models.proactive_care import PSYCHOLOGICAL_CONTACT_KINDS
 from antang_api.proactive_care.refine import Refiner
 from antang_api.proactive_care.reasons import message_reason
 from antang_api.proactive_care.topics import topic_cooldown_until, topic_prefix
@@ -148,6 +150,12 @@ def _end_claim(
         task.finished_at = now
 
 
+async def _diary_linked(session: AsyncSession, task: ProactiveCareTask) -> bool:
+    return await session.scalar(select(FearDiaryEntry.id).where(
+        FearDiaryEntry.user_id == task.user_id, FearDiaryEntry.follow_up_task_id == task.id,
+    )) is not None
+
+
 class ProactiveCareProcessor:
     """准备上下文、运行两个 Agent，并在用户未插话时提交唯一消息。"""
 
@@ -194,6 +202,10 @@ class ProactiveCareProcessor:
             care_settings = await session.get(ProactiveCareSettings, task.user_id)
             if care_settings is None:
                 raise RuntimeError("用户缺少主动关怀设置")
+            if care_settings.blocks_psychological_contact(task):
+                _end_claim(task, status=ProactiveCareTaskStatus.CANCELLED, reason="psychological_pause", now=now)
+                await session.commit()
+                return
 
             plan: CarePlan | None = None
             heart_rate_result: HeartRateShadowResult | None = None
@@ -232,14 +244,20 @@ class ProactiveCareProcessor:
                     )
                     await session.commit()
                     return
+            elif task.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+                if not await _diary_linked(session, task):
+                    _end_claim(task, status=ProactiveCareTaskStatus.CANCELLED,
+                               reason="diary_cancelled", now=now)
+                    await session.commit()
+                    return
             elif task.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL:
                 # 行为痕迹不是内部错误：开关关着就作废，不重排——重排也只会在
                 # 同一处再挡一次。
-                if not care_settings.health_events_enabled:
+                if not care_settings.psychological_signals_enabled:
                     _end_claim(
                         task,
                         status=ProactiveCareTaskStatus.CANCELLED,
-                        reason="health_events_disabled",
+                        reason="signals_disabled",
                         now=now,
                     )
                     await session.commit()
@@ -268,11 +286,11 @@ class ProactiveCareProcessor:
                     return
                 behavior_signal = matched[0]
             elif task.kind == ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP:
-                if not care_settings.health_events_enabled:
+                if not care_settings.psychological_signals_enabled:
                     _end_claim(
                         task,
                         status=ProactiveCareTaskStatus.CANCELLED,
-                        reason="health_events_disabled",
+                        reason="signals_disabled",
                         now=now,
                     )
                     await session.commit()
@@ -393,11 +411,7 @@ class ProactiveCareProcessor:
                 await session.commit()
                 return
 
-            if task.kind in (
-                ProactiveCareTaskKind.ROUTINE_CHECK_IN,
-                ProactiveCareTaskKind.BEHAVIOR_SIGNAL,
-                ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP,
-            ):
+            if task.kind in PSYCHOLOGICAL_CONTACT_KINDS:
                 quota = await weekly_quota(
                     session,
                     user_id=task.user_id,
@@ -423,6 +437,16 @@ class ProactiveCareProcessor:
                             reason="weekly_contact_limit_expired",
                             now=now,
                         )
+                        await session.commit()
+                        return
+                    if task.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+                        if resumes_at >= task.expires_at:
+                            _end_claim(task, status=ProactiveCareTaskStatus.EXPIRED,
+                                       reason="weekly_contact_limit_expired", now=now)
+                        else:
+                            task.attempt_count -= 1
+                            _end_claim(task, status=ProactiveCareTaskStatus.SCHEDULED,
+                                       reason="weekly_contact_limit", now=now, due_at=resumes_at)
                         await session.commit()
                         return
                     if resumes_at >= task.expires_at:
@@ -502,7 +526,7 @@ class ProactiveCareProcessor:
                                 )
                         else:
                             task.attempt_count -= 1
-                            if task.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL:
+                            if task.kind != ProactiveCareTaskKind.ROUTINE_CHECK_IN:
                                 _end_claim(
                                     task,
                                     status=ProactiveCareTaskStatus.SCHEDULED,
@@ -641,6 +665,9 @@ class ProactiveCareProcessor:
                     "never_mention_counts": True,
                 }
                 memory_query = behavior_signal.label
+            elif task.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+                trigger = {"kind": task.kind.value}
+                memory_query = ""
             elif task.kind == ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP:
                 if dual_risk is None:
                     raise RuntimeError("双风险回访任务缺少标注")
@@ -817,15 +844,19 @@ class ProactiveCareProcessor:
             root_run_id = root_run.id
             await session.commit()
 
-        async with self._sessions() as session:
-            context_payload[
-                "companion_memory"
-            ] = await self._companion_memory.recall_for_proactive(
-                session,
-                user_id,
-                query=memory_query,
-                query_timestamp=now,
-            )
+        if task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+            # A neutral invitation needs neither prior chat nor the contents of the diary.
+            context_payload = {"must_send": True, "trigger": trigger}
+        else:
+            async with self._sessions() as session:
+                context_payload[
+                    "companion_memory"
+                ] = await self._companion_memory.recall_for_proactive(
+                    session,
+                    user_id,
+                    query=memory_query,
+                    query_timestamp=now,
+                )
 
         model_text = json.dumps(context_payload, ensure_ascii=False)
         model_message = HumanMessage(content=model_text)
@@ -1124,7 +1155,9 @@ class ProactiveCareProcessor:
             if live_settings is None:
                 raise RuntimeError("用户缺少主动关怀设置")
             authorization_reason: str | None = None
-            if (
+            if live_settings.blocks_psychological_contact(task):
+                authorization_reason = "psychological_pause"
+            elif (
                 task_kind == ProactiveCareTaskKind.ROUTINE_CHECK_IN
                 and live_settings.routine_cadence == RoutineCareCadence.DISABLED
             ):
@@ -1139,11 +1172,23 @@ class ProactiveCareProcessor:
                     or live_plan.revision != task.care_plan_revision
                 ):
                     authorization_reason = "plan_not_active"
-            elif (
-                task_kind == ProactiveCareTaskKind.HEALTH_EVENT
-                and not live_settings.health_events_enabled
-            ):
+            elif task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP and not await _diary_linked(session, task):
+                authorization_reason = "diary_cancelled"
+            elif (task_kind in (ProactiveCareTaskKind.BEHAVIOR_SIGNAL, ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP)
+                  and not live_settings.psychological_signals_enabled):
+                authorization_reason = "signals_disabled"
+            elif task_kind == ProactiveCareTaskKind.HEALTH_EVENT and not live_settings.health_events_enabled:
                 authorization_reason = "health_events_disabled"
+
+            if authorization_reason is None and task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+                # The patient can lower the cap while the draft is being reviewed.
+                live_quota = await weekly_quota(
+                    session, user_id=user_id, now=finished_at,
+                    profile=await read_latest_assessment(session, user_id),
+                    preferred=live_settings.weekly_contact_limit,
+                )
+                if live_quota.exhausted:
+                    authorization_reason = "weekly_contact_limit"
 
             if authorization_reason is not None:
                 for run in (root_run, auditor_run):
