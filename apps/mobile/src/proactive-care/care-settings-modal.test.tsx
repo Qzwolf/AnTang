@@ -38,7 +38,11 @@ const settings: ProactiveCareSettings = {
 describe('CareSettingsModal', () => {
   test('loads settings without requesting notification permission', async () => {
     const api = {
-      getProactiveCareSettings: jest.fn().mockResolvedValue(settings),
+      getProactiveCareSettings: jest.fn().mockResolvedValue({
+        ...settings, psychologicalContactsPaused: true, psychologicalSignalsEnabled: false,
+        upcomingPlans: [{ id: 'one', summary: '聊聊昨晚的担心', followUpAt: '2026-12-08T09:00:00Z', revision: 3 }],
+      }),
+      cancelCarePlan: jest.fn().mockResolvedValue(undefined),
       putProactiveCareSettings: jest.fn(),
     } as unknown as ApiClient;
     const requestNotificationPermission = jest.fn();
@@ -69,12 +73,13 @@ describe('CareSettingsModal', () => {
     expect(requestNotificationPermission).not.toHaveBeenCalled();
     expect(enableBackgroundHealth).not.toHaveBeenCalled();
     expect(tree!.root.findByProps({ children: '每三天（推荐）' })).toBeTruthy();
-    expect(
-      tree!.root.findByProps({
-        children:
-          '只在聊天中明确约定的时间复盘你同意的计划，不会变成通用闹钟或服药提醒。',
-      }),
-    ).toBeTruthy();
+    expect(tree!.root.findByProps({ accessibilityLabel: '暂停主动心理联系' }).props.value).toBe(true);
+    expect(tree!.root.findByProps({ accessibilityLabel: '根据心理线索回访' }).props.value).toBe(false);
+    await act(async () => {
+      tree!.root.findByProps({ accessibilityLabel: '取消预约：聊聊昨晚的担心' }).props.onPress();
+    });
+    expect(api.cancelCarePlan).toHaveBeenCalledWith('one', 3);
+    expect(tree!.root.findByProps({ children: '目前没有待进行的预约。' })).toBeTruthy();
     expect(
       tree!.root.findByProps({
         children:
@@ -124,7 +129,7 @@ describe('CareSettingsModal', () => {
       .map((node) => node.props.children)
       .flat(Infinity)
       .join('');
-    expect(text).toContain('本周已主动联系 3 次');
+    expect(text).toContain('过去 7 天已主动联系 3 次');
     expect(text).toContain('上限 4 次');
     expect(
       tree!.root.findAllByProps({ accessibilityLabel: '继续接收日常问候' }),
@@ -299,7 +304,7 @@ describe('CareSettingsModal', () => {
       quietHoursStart: '21:30',
       quietHoursEnd: '07:15',
       healthNotificationPreviewEnabled: true,
-      weeklyContactLimit: 4,
+      weeklyContactLimit: null,
       checkInHour: null,
     });
     act(() => tree!.unmount());
@@ -339,13 +344,19 @@ describe('CareSettingsModal', () => {
       );
     });
 
-    // 没定过上限时先显示「暂按 3 次」，加一次就是 4 次，且来源变成患者自己。
+    // 自动模式默认 3 次，第一次调节切换到手动模式。
     act(() => {
       tree!.root
         .findByProps({ accessibilityLabel: '每周上限加一次' })
         .props.onPress();
     });
     expect(JSON.stringify(tree!.toJSON())).toContain('4 次');
+    for (let cap = 5; cap <= 7; cap += 1) {
+      act(() => {
+        tree!.root.findByProps({ accessibilityLabel: '每周上限加一次' }).props.onPress();
+      });
+    }
+    expect(tree!.root.findByProps({ accessibilityLabel: '每周上限加一次' }).props.disabled).toBe(true);
 
     // 问候时间默认「不固定」，第一次按加号落在早上九点（不是半夜）。
     act(() => {
@@ -369,7 +380,7 @@ describe('CareSettingsModal', () => {
       quietHoursStart: '22:00',
       quietHoursEnd: '08:00',
       healthNotificationPreviewEnabled: false,
-      weeklyContactLimit: 4,
+      weeklyContactLimit: 7,
       checkInHour: 9,
     });
     act(() => tree!.unmount());

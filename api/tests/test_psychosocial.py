@@ -122,6 +122,8 @@ def test_guidance_states_the_contact_limit_without_quoting_scores() -> None:
     )
     guidance = render_guidance(profile)
     assert "[沟通方式参考]" in guidance
+    assert "只有对方明确约定时间才安排心理回访" in guidance
+    assert "不要承诺 App 能提前发现或提醒低血糖" in guidance
     assert f"不超过 {profile.weekly_contact_limit} 次" in guidance
     # 分数是内部参考，不能出现在要交给模型的原话里。
     assert "90" not in guidance

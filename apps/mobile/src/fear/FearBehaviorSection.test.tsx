@@ -67,6 +67,7 @@ function buildApi(
       .mockResolvedValue(options.afterDelete ?? value),
     getFearBehaviorLogs: jest.fn().mockResolvedValue(logs),
     getBeliefEvents: jest.fn().mockResolvedValue(events),
+    correctFearBehaviorLog: jest.fn(),
     deleteFearBehaviorLog: options.deleteFails
       ? jest.fn().mockRejectedValue(new Error('删除失败'))
       : jest.fn().mockResolvedValue(undefined),
@@ -110,6 +111,30 @@ async function render(
 }
 
 describe('FearBehaviorSection', () => {
+  it('corrects the behavior, count and label and uses the replacement id for deletion', async () => {
+    const api = buildApi(summary(), { logs: [behaviorLog()] });
+    api.correctFearBehaviorLog.mockResolvedValue(behaviorLog({
+      id: 'replacement', note: '只是多测了一次', kind: 'extra_check', label: '额外查血糖', count: 1,
+    }));
+    const tree = await render(api);
+    const tap = async (label: string) => act(async () => { findByLabel(tree, label).props.onPress(); });
+    await tap('修改夜间反复确认血糖');
+    await act(async () => findByLabel(tree, '修改记录内容').props.onChangeText('只是多测了一次'));
+    await tap('额外查血糖');
+    await act(async () => findByLabel(tree, '行为次数').props.onChangeText('51'));
+    expect(findByLabel(tree, '保存修改').props.disabled).toBe(true);
+    await act(async () => findByLabel(tree, '行为次数').props.onChangeText('1'));
+    await tap('保存修改');
+    expect(api.correctFearBehaviorLog).toHaveBeenCalledWith(behaviorLog().id, {
+      text: '只是多测了一次', kind: 'extra_check', count: 1,
+    });
+    expect(api.getFearSummary).toHaveBeenCalledTimes(2);
+    expect(treeText(tree)).toContain('只是多测了一次');
+    await tap('删除额外查血糖');
+    await tap('确认删除');
+    expect(api.deleteFearBehaviorLog).toHaveBeenCalledWith('replacement');
+  });
+
   it('说出最近提到过什么，但不报次数', async () => {
     const tree = await render(buildApi(summary()));
     const text = treeText(tree);
@@ -173,6 +198,7 @@ describe('FearBehaviorSection', () => {
       getFearSummary: jest.fn().mockRejectedValue(new Error('网络不可用')),
       getFearBehaviorLogs: jest.fn().mockResolvedValue([]),
       getBeliefEvents: jest.fn().mockResolvedValue([]),
+      correctFearBehaviorLog: jest.fn(),
       deleteFearBehaviorLog: jest.fn(),
       deleteBeliefEvent: jest.fn(),
     };

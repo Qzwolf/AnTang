@@ -68,6 +68,7 @@ type ChatAction =
   | { type: 'request-rejected'; requestId: string; message: string | null }
   | { type: 'request-cancelled' }
   | { type: 'transport-failed'; message: string }
+  | { type: 'close-diary'; id: string; entryId?: string }
   | { type: 'clear-error' };
 
 function hasGeneratingAssistant(messages: ChatMessage[]): boolean {
@@ -81,7 +82,14 @@ function mergeMessages(
   incoming: ChatMessage[],
 ): ChatMessage[] {
   const messages = new Map(current.map((message) => [message.id, message]));
-  for (const message of incoming) messages.set(message.id, message);
+  for (const message of incoming) {
+    const currentMessage = messages.get(message.id);
+    messages.set(message.id, {
+      ...message,
+      ...(currentMessage?.diaryProposal ? { diaryProposal: currentMessage.diaryProposal } : {}),
+      ...(currentMessage?.diaryEntryId ? { diaryEntryId: currentMessage.diaryEntryId } : {}),
+    });
+  }
   return [...messages.values()].sort((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
   );
@@ -108,6 +116,9 @@ function updatePendingAssistant(
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
+    case 'close-diary':
+      return { ...state, messages: state.messages.map((message) => message.id === action.id
+        ? { ...message, diaryProposal: undefined, diaryEntryId: action.entryId } : message) };
     case 'history-loading':
       return { ...state, historyLoading: true, error: null };
 
@@ -153,6 +164,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         role: 'user',
         status: 'completed',
         content: action.content,
+        proactiveReason: null,
         sources: [],
         attachments: action.attachment === null ? [] : [action.attachment],
         createdAt: action.now,
@@ -164,6 +176,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         role: 'assistant',
         status: 'generating',
         content: '',
+        proactiveReason: null,
         sources: [],
         attachments: [],
         createdAt: action.now,
@@ -193,6 +206,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         role: 'assistant',
         status: 'generating',
         content: '',
+        proactiveReason: null,
         sources: [],
         attachments: [],
         createdAt: action.now,
@@ -254,6 +268,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
             ...message,
             status: 'completed',
             sources: event.sources,
+            ...(event.diaryProposal ? { diaryProposal: event.diaryProposal } : {}),
             completedAt: new Date().toISOString(),
           })),
           sending: false,

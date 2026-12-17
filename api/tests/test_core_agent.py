@@ -181,14 +181,12 @@ def test_core_prompt_does_not_turn_a_reassurance_check_into_a_reason() -> None:
     assert "“睡前再确认一次就踏实了”" in SYSTEM_PROMPT
 
 
-def test_core_prompt_records_beliefs_and_fear_behaviors_instead_of_only_noticing_them() -> None:
-    # 线上 akaa 说「我怕我会像他们一样」，回复接住了情绪，但心理那张表一条都没落。
-    # 根因是提示词从头到尾没有要求调这两个工具——模型把它当成可选的背景判断。
-    assert "心理这一侧要落库" in SYSTEM_PROMPT
-    assert "记这条信念" in SYSTEM_PROMPT
-    assert "记这次行为" in SYSTEM_PROMPT
-    assert "不要从语气里推断" in SYSTEM_PROMPT
-    assert "不要报次数" in SYSTEM_PROMPT
+def test_core_prompt_leaves_diary_confirmation_to_the_user() -> None:
+    assert "propose_diary_cards" in SYSTEM_PROMPT
+    assert "不推测情绪" in SYSTEM_PROMPT
+    assert "由本人在界面决定是否保存" in SYSTEM_PROMPT
+    assert "不要为草稿调用计划工具" in SYSTEM_PROMPT
+    assert "记这次行为" not in SYSTEM_PROMPT
 
 
 def test_core_prompt_keeps_calls_and_repetition_out_of_the_reply() -> None:
@@ -199,6 +197,30 @@ def test_core_prompt_keeps_calls_and_repetition_out_of_the_reply() -> None:
     assert "不要写给自己看的批注、推演或草稿" in SYSTEM_PROMPT
     assert "不要用 Markdown 记号" in SYSTEM_PROMPT
     assert "必须至少原样复制一个" in SYSTEM_PROMPT
+
+
+def test_core_prompt_does_not_read_the_patients_words_back_as_proof() -> None:
+    # 曾经出现过「记下了。你说『怕低血糖，怕没人发现』——这句我留着」这种交差式复述，
+    # 像在填表而不像在说话。
+    assert "不要把患者刚说的话括起来再复述一遍" in SYSTEM_PROMPT
+    assert "不要引号、不要重述" in SYSTEM_PROMPT
+
+
+def test_core_prompt_does_not_dump_a_list_of_guesses_at_a_bad_night() -> None:
+    # akaa 凌晨说「我死了你会想我吗」，回复把可能的原因一口气列了三条，
+    # 像审问也像清单；而且「明早我来问你」只是口头答应，没有排成一次真的联系。
+    assert "不要一口气列出三五条可能的原因" in SYSTEM_PROMPT
+    assert "他越难受，你越要少说" in SYSTEM_PROMPT
+    assert "工具返回成功以后才说「明天早上我来问你」" in SYSTEM_PROMPT
+    assert "空口答应" in SYSTEM_PROMPT
+
+
+def test_core_prompt_keeps_the_number_and_the_feeling_apart() -> None:
+    # 血糖低但他没感觉，和血糖不高他却很怕，是两种处境，不能一套话说完。
+    assert "血糖这件事要同时看两面" in SYSTEM_PROMPT
+    assert "当时你有感觉到吗" in SYSTEM_PROMPT
+    assert "血糖低但他没感觉" in SYSTEM_PROMPT
+    assert "血糖不算低但他很怕" in SYSTEM_PROMPT
 
 
 async def test_core_model_rejects_missing_dynamic_prompt() -> None:

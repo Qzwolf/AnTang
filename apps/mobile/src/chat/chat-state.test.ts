@@ -136,6 +136,7 @@ describe('chatReducer', () => {
       role: 'user',
       status: 'completed',
       content: '旧内容',
+      proactiveReason: null,
       sources: [],
       attachments: [],
       createdAt: '2026-07-13T09:00:00.000Z',
@@ -147,6 +148,7 @@ describe('chatReducer', () => {
       role: 'assistant',
       status: 'completed',
       content: '今天感觉怎么样？',
+      proactiveReason: null,
       sources: [],
       attachments: [],
       createdAt: '2026-07-13T09:30:00.000Z',
@@ -199,6 +201,7 @@ describe('chatReducer', () => {
         role: 'user',
         status: 'completed',
         content: '我有点担心低血糖',
+        proactiveReason: null,
         sources: [],
       attachments: [],
         createdAt: '2026-07-13T10:00:00.000Z',
@@ -210,6 +213,7 @@ describe('chatReducer', () => {
         role: 'assistant',
         status: 'failed',
         content: '生成到一半',
+        proactiveReason: null,
         sources: [],
       attachments: [],
         createdAt: '2026-07-13T10:00:01.000Z',
@@ -271,6 +275,7 @@ describe('chatReducer', () => {
       role: 'assistant',
       status: 'failed',
       content: '生成失败',
+      proactiveReason: null,
       sources: [],
       attachments: [],
       createdAt: '2026-07-13T10:00:00.000Z',
@@ -309,6 +314,7 @@ describe('chatReducer', () => {
       role: 'assistant',
       status: 'failed',
       content: '生成失败',
+      proactiveReason: null,
       sources: [],
       attachments: [],
       createdAt: '2026-07-13T10:00:00.000Z',
@@ -339,6 +345,7 @@ describe('chatReducer', () => {
       role: 'assistant',
       status: 'generating',
       content: '部分内容',
+      proactiveReason: null,
       sources: [],
       attachments: [],
       createdAt: '2026-07-13T10:00:00.000Z',
@@ -409,4 +416,22 @@ describe('chatReducer', () => {
     expect(state.messages[1].status).toBe('generating');
     expect(state.pendingRequestId).toBe(clientId);
   });
+});
+
+test('keeps the proposal on its assistant turn and never revives a dismissed draft', () => {
+  const started = chatReducer(startedState(), { type: 'stream-event', event: {
+    type: 'message_started', userMessageId: userId, assistantMessageId: assistantId, runId,
+  } });
+  const diaryProposal = { source_message_id: userId, situation: null, thought: null, feeling: '紧张', actions: [] };
+  const completed = chatReducer(started, { type: 'stream-event', event: {
+    type: 'message_completed', inputTokens: 1, outputTokens: 1, sources: [], diaryProposal,
+  } });
+  expect(completed.messages[1].diaryProposal).toEqual(diaryProposal);
+  const dismissed = chatReducer(completed, { type: 'close-diary', id: assistantId });
+  expect(dismissed.messages[1].diaryProposal).toBeUndefined();
+  expect(dismissed.messages[0].content).toBe(started.messages[0].content);
+  const saved = chatReducer(completed, { type: 'close-diary', id: assistantId, entryId: userId });
+  const refreshed = chatReducer(saved, { type: 'history-merged', messages: dismissed.messages });
+  expect(refreshed.messages[1].diaryProposal).toBeUndefined();
+  expect(refreshed.messages[1].diaryEntryId).toBe(userId);
 });
