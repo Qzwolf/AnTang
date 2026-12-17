@@ -1511,8 +1511,10 @@ async def test_user_message_during_plan_audit_does_not_consume_failure_budget(
         )
 
 
+@pytest.mark.parametrize("pause", [False, True])
 async def test_disabling_routine_during_audit_prevents_the_message(
     committed_user_id: UUID,
+    pause: bool,
 ) -> None:
     now = datetime.now(timezone.utc)
     async with session_factory() as session:
@@ -1539,7 +1541,10 @@ async def test_disabling_routine_during_audit_prevents_the_message(
                 committed_user_id,
             )
             assert care_settings is not None
-            care_settings.routine_cadence = RoutineCareCadence.DISABLED
+            if pause:
+                care_settings.psychological_contacts_paused = True
+            else:
+                care_settings.routine_cadence = RoutineCareCadence.DISABLED
             await session.commit()
 
     processor = ProactiveCareProcessor(
@@ -1573,7 +1578,7 @@ async def test_disabling_routine_during_audit_prevents_the_message(
         task = await session.get(ProactiveCareTask, task_id)
         assert task is not None
         assert task.status == ProactiveCareTaskStatus.CANCELLED
-        assert task.outcome_reason == "routine_disabled"
+        assert task.outcome_reason == ("psychological_pause" if pause else "routine_disabled")
         assert (
             await session.scalar(
                 select(Message.id).where(Message.user_id == committed_user_id)
@@ -2259,7 +2264,9 @@ async def test_a_draft_without_numbers_skips_the_second_pass(
     assert calls == []
 
 
+@pytest.mark.parametrize("withdrawn", [False, True])
 async def test_a_signal_comes_with_one_small_thing_to_do(
+    withdrawn: bool,
     committed_user_id: UUID,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2272,7 +2279,7 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
         care_settings.routine_cadence = RoutineCareCadence.EVERY_3_DAYS
         care_settings.quiet_hours_start = datetime.min.time()
         care_settings.quiet_hours_end = datetime.min.time()
-        care_settings.health_events_enabled = True
+        care_settings.psychological_signals_enabled = True
         session.add(
             ProactiveCareTask(
                 user_id=committed_user_id,
@@ -2288,7 +2295,13 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
         )
         await session.commit()
 
+    checks = 0
+
     async def fake_signals(*_args: object, **_kwargs: object) -> list[BehaviorSignal]:
+        nonlocal checks
+        checks += 1
+        if withdrawn and checks > 1:
+            return []
         return [
             BehaviorSignal(
                 kind="repeated_check",
@@ -2324,3 +2337,102 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
 
     payload = json.loads(draft_graph.calls[0][0]["messages"][0].content)
     assert payload["suggested_action"]["text"] == ACTIONS["wait_ten_minutes"].text
+    async with session_factory() as session:
+        task = await session.scalar(select(ProactiveCareTask).where(
+            ProactiveCareTask.user_id == committed_user_id,
+            ProactiveCareTask.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL,
+        ))
+        assert task is not None
+        if withdrawn:
+            assert task.status == ProactiveCareTaskStatus.CANCELLED
+            assert task.outcome_reason == "behavior_signal_gone"
+        else:
+            assert task.status == ProactiveCareTaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_user_id, cancel):
+    from antang_api.models.psychosocial import FearDiaryEntry
+    from antang_api.routers.fear_diary import _cancel_pending
+
+    now = datetime.now(timezone.utc)
+    entry_id = uuid4()
+    async with session_factory() as session:
+        settings = await session.get(ProactiveCareSettings, committed_user_id)
+        assert settings is not None and not settings.health_events_enabled
+        settings.quiet_hours_start = settings.quiet_hours_end = datetime.min.time()
+        task = ProactiveCareTask(user_id=committed_user_id, kind=ProactiveCareTaskKind.DIARY_FOLLOW_UP,
+                                 status=ProactiveCareTaskStatus.SCHEDULED, due_at=now - timedelta(minutes=1),
+                                 expires_at=now + timedelta(hours=12))
+        session.add(task)
+        await session.flush()
+        task_id = task.id
+        session.add(FearDiaryEntry(user_id=committed_user_id, id=entry_id, note="只给自己看的话",
+                                   follow_up_task_id=task_id))
+        await session.commit()
+
+    async def revoke():
+        async with session_factory() as session:
+            row = await session.get(FearDiaryEntry, (committed_user_id, entry_id))
+            assert row
+            await _cancel_pending(session, row)
+            await session.commit()
+
+    draft = FakeGraph(ProactiveCareDecision(action="send", message="如果你愿意，后来怎么样了？", reason="本人预约"))
+    audit = FakeGraph(ProactiveCareAudit(decision="approve", reason="仅邀请回顾"), before_return=revoke if cancel else None)
+    memory = FakeMemory()
+    processor = ProactiveCareProcessor(agent=cast(Any, draft), auditor=cast(Any, audit),
+        companion_memory=cast(Any, memory), token_model=cast(Any, FakeTokenModel()), model_name="test-model")
+    assert await ProactiveCareWorker(process_task=processor.process).run_once(now=now)
+    assert json.loads(draft.calls[0][0]["messages"][0].content) == {
+        "trigger": {"kind": "diary_follow_up"}, "must_send": True,
+    }
+    assert not memory.calls
+    async with session_factory() as session:
+        sent = await session.scalar(select(Message).where(Message.user_id == committed_user_id))
+        task = await session.get(ProactiveCareTask, task_id)
+        assert task
+        if cancel:
+            assert sent is None and task.status == ProactiveCareTaskStatus.CANCELLED
+        else:
+            assert sent and sent.proactive_reason and "担心日记" in sent.proactive_reason
+            assert task.status == ProactiveCareTaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize("limit", ["weekly", "daily", "quiet"])
+async def test_diary_invitation_respects_contact_limits(committed_user_id, limit):
+    from antang_api.models.psychosocial import FearDiaryEntry
+    now = datetime.now(timezone.utc)
+    if limit != "quiet":
+        await _seed_sent_routine_contacts(committed_user_id, sent_at_each=[
+            now - (timedelta(days=2) if limit == "weekly" else timedelta(hours=2))
+        ])
+    async with session_factory() as session:
+        settings = await session.get(ProactiveCareSettings, committed_user_id)
+        assert settings
+        settings.weekly_contact_limit = 1 if limit == "weekly" else 3
+        settings.timezone = "UTC"
+        settings.quiet_hours_start = settings.quiet_hours_end = datetime.min.time()
+        if limit == "quiet":
+            settings.quiet_hours_start = (now - timedelta(hours=1)).time()
+            settings.quiet_hours_end = (now + timedelta(hours=1)).time()
+        task = ProactiveCareTask(user_id=committed_user_id, kind=ProactiveCareTaskKind.DIARY_FOLLOW_UP,
+                                 status=ProactiveCareTaskStatus.SCHEDULED, due_at=now - timedelta(minutes=1),
+                                 expires_at=now + timedelta(hours=24))
+        session.add(task)
+        await session.flush()
+        task_id = task.id
+        session.add(FearDiaryEntry(user_id=committed_user_id, id=uuid4(), note="一件小事",
+                                   follow_up_task_id=task.id))
+        await session.commit()
+    draft = FakeGraph(ProactiveCareDecision(action="skip", message=None, reason="不应起草"))
+    processor = ProactiveCareProcessor(agent=cast(Any, draft), auditor=cast(Any, draft),
+        companion_memory=cast(Any, FakeMemory()), token_model=cast(Any, FakeTokenModel()), model_name="test-model")
+    assert await ProactiveCareWorker(process_task=processor.process).run_once(now=now)
+    assert not draft.calls
+    async with session_factory() as session:
+        task = await session.get(ProactiveCareTask, task_id)
+        assert task and task.outcome_reason == {
+            "weekly": "weekly_contact_limit_expired", "daily": "ordinary_contact_limit",
+            "quiet": "quiet_hours",
+        }[limit]

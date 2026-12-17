@@ -1,7 +1,9 @@
+import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { ApiClient } from "../api/client";
 import { FearBehaviorSection } from "../fear/FearBehaviorSection";
+import { FearDiary } from "../psychosocial/FearDiary";
 import { CaseGraphSection } from "../psychosocial/CaseGraphSection";
 import { DualRiskSection } from "../psychosocial/DualRiskSection";
 import { PsychosocialSection } from "../psychosocial/PsychosocialSection";
@@ -15,14 +17,23 @@ type Props = {
     | "getWho5Instrument"
     | "recordPsychosocialAssessment"
     | "getCaseGraph"
+    | "correctCaseNode"
+    | "deleteCaseNode"
+    | "correctFearBehaviorLog"
     | "getDualRiskEntries"
     | "getFearSummary"
     | "getFearBehaviorLogs"
     | "getBeliefEvents"
+    | "getFearDiary"
+    | "reviewFearDiary"
+    | "saveFearDiary"
+    | "deleteFearDiary" | "completeChatReflection" | "bookDiaryFollowUp" | "cancelDiaryFollowUp"
+    | "getCgmSamples"
     | "deleteFearBehaviorLog"
     | "deleteBeliefEvent"
   >;
   onOpenCareSettings: () => void;
+  onOpenChat: () => void;
   /** 在「血糖和你的感觉」里点一行：切到记录页并落到那一条。 */
   onOpenRecord?: (measuredAt: string) => void;
   /** 切到「心理」时重建一次，刚在对话里记下的念头要立刻能看到。 */
@@ -41,9 +52,13 @@ type Props = {
 export function MindScreen({
   api,
   onOpenCareSettings,
+  onOpenChat,
   onOpenRecord,
   visible = true,
 }: Props) {
+  const [diaryRevision, setDiaryRevision] = useState(0);
+  const [cardsRevision, setCardsRevision] = useState(0);
+  const refreshDiary = () => setDiaryRevision(n => n + 1);
   // 用 key 让切回来时重新拉一次：量表上次填写时间、念头条数都会变。
   return (
     <ScrollView
@@ -59,13 +74,15 @@ export function MindScreen({
         </Text>
       </View>
 
+      {visible && <FearDiary api={api} onOpenChat={onOpenChat} revision={diaryRevision}
+        onCardsRemoved={() => setCardsRevision(n => n + 1)} />}
       <DualRiskSection api={api} onOpenRecord={onOpenRecord} />
 
-      <CaseGraphSection api={api} />
+      <CaseGraphSection key={'graph-' + cardsRevision} api={api} onChanged={refreshDiary} />
 
       <PsychosocialSection api={api} />
 
-      <FearBehaviorSection api={api} mode="all" />
+      <FearBehaviorSection key={'logs-' + cardsRevision} api={api} mode="all" onChanged={refreshDiary} />
 
       <View style={styles.group}>
         <Pressable

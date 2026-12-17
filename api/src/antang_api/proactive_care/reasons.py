@@ -27,7 +27,7 @@ DEFAULT_TIMEZONE = "Asia/Shanghai"
 
 # 没有时间可用时的兜底句（也用于「这会儿是深夜」这种不适合按点说话的时段）。
 ROUTINE_REASON = "到了我们平时说说话的时间"
-PLAN_REASON = "你答应过这时候回来说一声"
+PLAN_REASON = "我们约好再聊这件事"
 HEART_OTHER_REASON = "手环记录里有一段和平时不太一样"
 SIGNAL_FALLBACK_REASON = "这几天的记录有点不一样"
 
@@ -160,15 +160,17 @@ def message_reason(
     if task.kind == ProactiveCareTaskKind.ROUTINE_CHECK_IN:
         return _routine_reason(local_now)
     if task.kind == ProactiveCareTaskKind.PLAN_FOLLOW_UP:
-        when = _day_word(
-            (_as_datetime(task.due_at) or current).astimezone(zone),
-            local_now,
-        )
-        return f"你答应过{when}回来说一声" if when else PLAN_REASON
+        due_at = _as_datetime(task.due_at)
+        if due_at is None:
+            return PLAN_REASON
+        when = _day_word(due_at.astimezone(zone), local_now)
+        return f"我们约好{when}再聊这件事"
     if task.kind == ProactiveCareTaskKind.HEALTH_EVENT:
         return _health_reason(task, local_now, zone)
     if task.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL:
         return _signal_reason(task, local_now, zone)
+    if task.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+        return "你在担心日记里约了这次回顾"
     if task.kind == ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP:
         return _dual_risk_reason(task, local_now, zone)
     return SIGNAL_FALLBACK_REASON

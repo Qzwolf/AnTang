@@ -182,6 +182,7 @@ function AppRoot() {
 
   return (
     <PatientShell
+      key={state.user.id}
       api={api}
       onSignedOut={() => setState({ kind: "signed-out" })}
       user={state.user}
@@ -301,6 +302,7 @@ function PatientShell({
         >
           <MindScreen
             api={api}
+            onOpenChat={() => setTab("chat")}
             onOpenCareSettings={() => openPage("care")}
             onOpenRecord={openRecordAt}
             visible={tab === "mind"}

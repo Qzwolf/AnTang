@@ -3,6 +3,7 @@ import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 
 import type { TokenStore } from "../auth/token-store";
+import { parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type ActionKind, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
 import { consumeChatStream } from "./ndjson";
 import {
   parseAuthResult,
@@ -725,6 +726,14 @@ export class ApiClient {
     return parseProactiveCareSettings(await responseJson(response));
   }
 
+  async cancelCarePlan(id: string, revision: number): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/proactive-care/plans/${encodeURIComponent(id)}?revision=${revision}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
   async putProactiveCareSettings(
     settings: ProactiveCareSettingsInput,
   ): Promise<ProactiveCareSettings> {
@@ -734,6 +743,8 @@ export class ApiClient {
         method: "PUT",
         body: JSON.stringify({
           routine_cadence: settings.routineCadence,
+          psychological_contacts_paused: settings.psychologicalContactsPaused,
+          psychological_signals_enabled: settings.psychologicalSignalsEnabled,
           plan_follow_up_enabled: settings.planFollowUpEnabled,
           health_events_enabled: settings.healthEventsEnabled,
           timezone: settings.timezone,
@@ -1262,6 +1273,80 @@ export class ApiClient {
     return parsePsychosocialProfile(await responseJson(response));
   }
 
+  async getFearDiary() {
+    const response = await this.authorizedFetch('/api/v1/fear-diary');
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntries(await responseJson(response));
+  }
+
+  async reviewFearDiary(draft: ReviewInput) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/review', {
+      method: 'POST', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseReview(await responseJson(response));
+  }
+
+  async saveFearDiary(id: string, draft: DiaryDraft) {
+    const response = await this.authorizedFetch(`/api/v1/fear-diary/${id}`, {
+      method: 'PUT', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async confirmChatDiary(sourceId: string, cards: DiaryCards) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/from-chat/' + encodeURIComponent(sourceId), {
+      method: 'PUT', body: JSON.stringify(cards),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async completeChatReflection(id: string, draft: DiaryDraft) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/reflection', {
+      method: 'PUT', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async bookDiaryFollowUp(id: string, due: Date) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/follow-up', {
+      method: 'PUT', body: JSON.stringify({ due_at: due.toISOString() }),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseDiaryFollowUp(await responseJson(response));
+  }
+
+  async cancelDiaryFollowUp(id: string) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/follow-up', { method: 'DELETE' });
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async deleteFearDiary(id: string, includeCards = false) {
+    const query = includeCards ? '?include_cards=true' : '';
+    const response = await this.authorizedFetch(
+      `/api/v1/fear-diary/${encodeURIComponent(id)}${query}`, { method: 'DELETE' },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async correctCaseNode(id: string, original: string, text: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify({ original, text }) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async deleteCaseNode(id: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`, { method: 'DELETE' },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
   async getCaseGraph(): Promise<CaseGraph> {
     const response = await this.authorizedFetch(
       '/api/v1/health-profile/case-graph',
@@ -1330,6 +1415,17 @@ export class ApiClient {
     );
     if (!response.ok) throw await this.apiError(response);
     return parseBeliefEvents(await responseJson(response));
+  }
+
+  async correctFearBehaviorLog(
+    id: string, change: { text: string; kind: ActionKind; count: number },
+  ): Promise<FearBehaviorLog> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/fear-behavior/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(change) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseFearBehaviorLogs([await responseJson(response)])[0];
   }
 
   async deleteFearBehaviorLog(id: string): Promise<void> {

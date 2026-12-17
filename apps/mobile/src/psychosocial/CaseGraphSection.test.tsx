@@ -28,6 +28,8 @@ function treeText(tree: ReactTestRenderer): string {
 function buildApi(graph: CaseGraph) {
   return {
     getCaseGraph: async () => graph,
+    correctCaseNode: jest.fn(),
+    deleteCaseNode: jest.fn(),
   };
 }
 
@@ -97,6 +99,37 @@ describe('CaseGraphSection', () => {
     const text = treeText(tree);
 
     expect(text).toContain('灰绿是念头，浅蓝是身上和心里的感觉');
-    expect(text).toContain('想改，就在对话里再说一次');
+    expect(text).toContain('可以随时修改或删除卡片');
+  });
+
+  it('keeps failed edits local and updates both ends of a link only after saving', async () => {
+    const api = buildApi(GRAPH);
+    const onChanged = jest.fn();
+    let tree!: ReactTestRenderer;
+    await act(async () => { tree = create(<CaseGraphSection api={api} onChanged={onChanged} />); });
+    const item = (label: string) => tree.root.findByProps({ accessibilityLabel: label });
+    const tap = async (label: string) => act(async () => { item(label).props.onPress(); });
+    await tap('修改念头');
+    await act(async () => item('修改记录内容').props.onChangeText('   '));
+    expect(item('保存修改').props.disabled).toBe(true);
+    await act(async () => item('修改记录内容').props.onChangeText('  我担心今晚睡不好  '));
+    api.correctCaseNode.mockRejectedValueOnce(new Error('网络不可用'));
+    await tap('保存修改');
+    expect(item('修改记录内容').props.value.trim()).toBe('我担心今晚睡不好');
+    expect(treeText(tree)).toContain('网络不可用');
+    expect(onChanged).not.toHaveBeenCalled();
+    await tap('保存修改');
+    expect(api.correctCaseNode).toHaveBeenCalledWith('n1', '我一到晚上就害怕', '我担心今晚睡不好');
+    expect(treeText(tree)).toContain('我担心今晚睡不好 → 触发 → 心里发紧');
+    await tap('删除情绪');
+    await tap('取消删除');
+    expect(api.deleteCaseNode).not.toHaveBeenCalled();
+    await tap('删除情绪');
+    await tap('确认删除');
+    expect(api.deleteCaseNode).toHaveBeenCalledWith('n2');
+    expect(treeText(tree)).not.toContain('心里发紧');
+    expect(treeText(tree)).not.toContain('触发');
+    expect(treeText(tree)).toContain('我担心今晚睡不好');
+    expect(onChanged).toHaveBeenCalledTimes(2);
   });
 });

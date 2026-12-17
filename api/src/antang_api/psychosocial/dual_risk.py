@@ -257,7 +257,7 @@ async def queue_follow_up(
     if not needs_follow_up(annotation):
         return None
     settings = await session.get(ProactiveCareSettings, user_id)
-    if settings is None or not settings.health_events_enabled:
+    if settings is None or settings.psychological_contacts_paused or not settings.psychological_signals_enabled:
         return None
     due_at = annotation.measured_at + FOLLOW_UP_AFTER
     if due_at <= now:

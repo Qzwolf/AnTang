@@ -11,9 +11,34 @@ from sqlalchemy import (
     func,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from antang_api.database import Base
+
+
+class FearDiaryEntry(Base):
+    __tablename__ = "fear_diary_entries"
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    chat_cards: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    # Server-only identities, never inferred from the current contents of a card.
+    card_ids: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
+
+    @property
+    def has_linked_cards(self) -> bool:
+        return bool(self.card_ids)
+
+    follow_up_task_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("proactive_care_tasks.id", ondelete="SET NULL"), unique=True
+    )
+    note: Mapped[str] = mapped_column(String(2000))
+    question: Mapped[str | None] = mapped_column(String(128))
+    answer: Mapped[str | None] = mapped_column(String(2000))
+    summary: Mapped[str | None] = mapped_column(String(4002))
+    reflection: Mapped[dict[str, str | None] | None] = mapped_column(JSONB(none_as_null=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class PsychosocialAssessment(Base):

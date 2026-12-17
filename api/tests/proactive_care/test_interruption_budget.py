@@ -261,6 +261,26 @@ async def test_a_second_lock_screen_notification_within_a_day_is_held_back(
         assert held.provider_error_code == "interruption_budget"
 
 
+async def test_pausing_then_resuming_does_not_release_an_old_psychological_push(
+    committed_user_id: UUID,
+) -> None:
+    now = datetime.now(timezone.utc)
+    async with session_factory() as session:
+        pending = await _make_pending_delivery(session, committed_user_id, now=now)
+        preferences = await session.get(ProactiveCareSettings, committed_user_id)
+        assert preferences is not None
+        preferences.last_psychological_pause_at = now + timedelta(minutes=1)
+        preferences.psychological_contacts_paused = False
+        await session.commit()
+    client = FakeExpoClient()
+    worker = PushDeliveryWorker(client=cast(Any, client))
+    assert await worker.run_once(now=now + timedelta(minutes=2))
+    assert not client.sent
+    async with session_factory() as session:
+        held = await session.get(PushDelivery, pending)
+        assert held is not None and held.provider_error_code == "psychological_pause"
+
+
 async def test_the_lock_screen_copy_uses_the_local_greeting() -> None:
     # 称呼来自账号本身，代码里没有任何默认名字；空账号就只说问候。
     morning = _care_notification_body(

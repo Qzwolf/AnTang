@@ -155,6 +155,8 @@ async def schedule_routine_check_in(
     care_settings = await session.get(ProactiveCareSettings, user_id)
     if care_settings is None:
         raise RuntimeError("用户缺少主动关怀设置")
+    if care_settings.psychological_contacts_paused:
+        return None
     if reset_existing:
         # 用户刚回来说话：不管之前积了几次没回应，都从零开始。
         care_settings.unanswered_contacts = 0
@@ -252,7 +254,7 @@ async def manage_care_plan(
             "plan_id": str(replay.id),
             "status": replay.status.value,
             "summary": replay.summary,
-            "follow_up_at": replay.follow_up_at.isoformat(),
+            "follow_up_at": replay.follow_up_at.astimezone(timezone.utc).isoformat(),
             "revision": replay.revision,
         }
 
@@ -314,18 +316,7 @@ async def manage_care_plan(
         if plan.status != CarePlanStatus.ACTIVE:
             raise ValueError("计划已经结束，不能再次修改")
 
-        await session.execute(
-            update(ProactiveCareTask)
-            .where(
-                ProactiveCareTask.care_plan_id == plan.id,
-                ProactiveCareTask.status == ProactiveCareTaskStatus.SCHEDULED,
-            )
-            .values(
-                status=ProactiveCareTaskStatus.CANCELLED,
-                outcome_reason="plan_changed",
-                finished_at=changed_at,
-            )
-        )
+        await cancel_scheduled_plan_tasks(session, plan.id, changed_at)
         plan.revision += 1
         plan.last_changed_by_message_id = trigger_message_id
         if action == "update":
@@ -357,9 +348,20 @@ async def manage_care_plan(
         "plan_id": str(plan.id),
         "status": plan.status.value,
         "summary": plan.summary,
-        "follow_up_at": plan.follow_up_at.isoformat(),
+        "follow_up_at": plan.follow_up_at.astimezone(timezone.utc).isoformat(),
         "revision": plan.revision,
     }
+
+
+async def cancel_scheduled_plan_tasks(session: AsyncSession, plan_id: UUID, now: datetime) -> None:
+    await session.execute(
+        update(ProactiveCareTask)
+        .where(
+            ProactiveCareTask.care_plan_id == plan_id,
+            ProactiveCareTask.status == ProactiveCareTaskStatus.SCHEDULED,
+        )
+        .values(status=ProactiveCareTaskStatus.CANCELLED, outcome_reason="plan_changed", finished_at=now)
+    )
 
 
 async def record_user_activity(

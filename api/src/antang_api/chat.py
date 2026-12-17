@@ -29,6 +29,7 @@ from antang_api.agents.core import (
 from antang_api.agents.promises import promise_target, unbacked_promise
 from antang_api.agents.relative_day import describe_today
 from antang_api.agents.runtime import AgentContext, ToolActivity
+from antang_api.schemas.diary_cards import ChatDiaryProposal
 from antang_api.citations import (
     VISIBLE_TURN_SEPARATOR,
     VisibleCitationTurn,
@@ -160,6 +161,7 @@ TOOL_ACTIVITY_PHASES: dict[str, ActivityPhase] = {
     RECORD_GLUCOSE_REPORT_TOOL_NAME: "organizing",
     DELETE_GLUCOSE_REPORT_TOOL_NAME: "organizing",
     "record_case_node": "organizing",
+    "propose_diary_cards": "organizing",
     "connect_case_nodes": "organizing",
     "read_case_graph": "reading",
     "record_dual_risk": "organizing",
@@ -1056,7 +1058,12 @@ async def stream_chat_run(
                 "stream_visibility": "user",
             },
         }
+        source_text = await session.scalar(select(Message.content).where(
+            Message.id == prepared_run.user_message_id, Message.user_id == user_id,
+            Message.role == MessageRole.USER,
+        ))
         runtime_context = AgentContext(
+            diary_source=source_text or "",
             user_id=user_id,
             run_id=prepared_run.run_id,
             input_message_count=input_message_count,
@@ -1201,7 +1208,15 @@ async def stream_chat_run(
             content = f"{content}\n\n{RECORD_NOT_SAVED_NOTICE}"
             yield TextDeltaEvent(delta=f"\n\n{RECORD_NOT_SAVED_NOTICE}")
 
+        proposal = None
+        if runtime_context.diary_proposals:
+            proposal = ChatDiaryProposal(
+                source_message_id=prepared_run.user_message_id,
+                **runtime_context.diary_proposals[0].model_dump(),
+            )
         insulin_notice = await _insulin_notice(session, prepared_run)
+        if proposal and any(a.kind in {"insulin_hold", "insulin_change"} for a in proposal.actions):
+            insulin_notice = INSULIN_NOTICE
         if insulin_notice is not None:
             content = f"{content}\n\n{insulin_notice}"
             yield TextDeltaEvent(delta=f"\n\n{insulin_notice}")
@@ -1223,6 +1238,7 @@ async def stream_chat_run(
             status=AgentRunStatus.COMPLETED.value,
         ).info("chat_run_finished")
         terminal_event = MessageCompletedEvent(
+            diary_proposal=proposal,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             sources=sources,

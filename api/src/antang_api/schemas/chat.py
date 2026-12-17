@@ -3,6 +3,8 @@ from typing import Annotated, Literal, TypeAlias
 from urllib.parse import urlsplit
 from uuid import UUID
 
+from antang_api.schemas.diary_cards import ChatDiaryProposal
+
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -130,6 +132,7 @@ class MessageCompletedEvent(BaseModel):
     """事件：回答已经完整生成并保存。"""
 
     type: Literal["message_completed"] = "message_completed"
+    diary_proposal: ChatDiaryProposal | None = Field(default=None, exclude_if=lambda v: v is None)
     input_tokens: int
     output_tokens: int
     sources: list[ChatSource]

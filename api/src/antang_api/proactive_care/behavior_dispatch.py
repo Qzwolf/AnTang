@@ -13,12 +13,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import distinct, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.models import (
     BehaviorSignalRecord,
     GlucoseReading,
+    FearBehaviorLog,
     ProactiveCareSettings,
     ProactiveCareTask,
     ProactiveCareTaskKind,
@@ -99,12 +100,14 @@ async def queue_behavior_signals(
 ) -> list[UUID]:
     """给现在命中的每一条痕迹排一个任务；已经在队里或刚提过的跳过。
 
-    每一条命中都会落一条 `behavior_signal_records`，`dispatched` 说明有没有真的
+    排除暂停前或已联系过的旧线索后，每一条命中都会落一条 `behavior_signal_records`，`dispatched` 说明有没有真的
     排成任务、`suppressed_reason` 说明为什么没排。校准期只记不发。
     """
 
     moment = now if now is not None else datetime.now(timezone.utc)
     settings = await session.get(ProactiveCareSettings, user_id)
+    if settings is None or settings.psychological_contacts_paused or not settings.psychological_signals_enabled:
+        return []
     calibrating = (
         settings is not None
         and settings.behavior_calibration_until is not None
@@ -116,6 +119,25 @@ async def queue_behavior_signals(
         session, user_id=user_id, now=moment, timezone_name=timezone_name
     ):
         event_key = behavior_event_key(signal.kind)
+        # The avoidance window lasts longer than the topic cooldown. Do not
+        # reopen a conversation on the same evidence after a pause or a reply.
+        latest = max(signal.evidence, default=None)
+        if latest is None or (
+            settings.last_psychological_pause_at is not None
+            and latest <= settings.last_psychological_pause_at
+        ):
+            continue
+        already_contacted = await session.scalar(
+            select(ProactiveCareTask.id).where(
+                ProactiveCareTask.user_id == user_id,
+                ProactiveCareTask.kind == ProactiveCareTaskKind.BEHAVIOR_SIGNAL,
+                ProactiveCareTask.health_event_key == event_key,
+                ProactiveCareTask.status == ProactiveCareTaskStatus.COMPLETED,
+                ProactiveCareTask.finished_at >= latest,
+            ).limit(1)
+        )
+        if already_contacted is not None:
+            continue
         evidence = dict(signal.as_dict())
         # 有过「低了却没感觉」的人，反复测量更可能是想找回掌控感：这句话跟着
         # 证据一起交给模型，不写进患者看到的消息里。
@@ -170,30 +192,24 @@ async def sweep_behavior_signals(
     now: datetime | None = None,
     limit: int = 50,
 ) -> list[UUID]:
-    """扫一遍最近有血糖记录、且开着健康事件的用户，给命中的排任务。
-
-    只扫「最近一天里有读数」的人：没有新数据的人不会凭空多出痕迹，扫他等于浪费
-    一次查询。校准期内这些人也会被扫到，只是只记不发。
-    """
-
+    """Only scan opt-ins. Self-reported avoidance needs no glucose data or device."""
     moment = now if now is not None else datetime.now(timezone.utc)
-    since = moment - timedelta(hours=24)
-    user_ids = (
-        await session.scalars(
-            select(distinct(GlucoseReading.user_id))
-            .join(
-                ProactiveCareSettings,
-                ProactiveCareSettings.user_id == GlucoseReading.user_id,
-            )
-            .where(
-                GlucoseReading.measured_at >= since,
-                GlucoseReading.measured_at <= moment,
-                GlucoseReading.revoked_at.is_(None),
-                ProactiveCareSettings.health_events_enabled.is_(True),
-            )
-            .limit(limit)
-        )
-    ).all()
+    recent_reading = select(GlucoseReading.user_id).where(
+        GlucoseReading.measured_at.between(moment - timedelta(hours=24), moment),
+        GlucoseReading.revoked_at.is_(None),
+    )
+    recent_avoidance = select(FearBehaviorLog.user_id).where(
+        FearBehaviorLog.kind == "exercise_avoidance",
+        FearBehaviorLog.occurred_at.between(moment - timedelta(days=14), moment),
+        FearBehaviorLog.deleted_at.is_(None),
+    )
+    user_ids = (await session.scalars(
+        select(ProactiveCareSettings.user_id).where(
+            ProactiveCareSettings.user_id.in_(recent_reading.union(recent_avoidance)),
+            ProactiveCareSettings.psychological_signals_enabled.is_(True),
+            ProactiveCareSettings.psychological_contacts_paused.is_(False),
+        ).limit(limit)
+    )).all()
     created: list[UUID] = []
     for user_id in user_ids:
         settings = await session.get(ProactiveCareSettings, user_id)

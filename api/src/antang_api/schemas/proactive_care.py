@@ -1,6 +1,7 @@
 import re
 from datetime import datetime, time
 from typing import Annotated, Any, Literal
+from uuid import UUID
 from zoneinfo import available_timezones
 
 from pydantic import (
@@ -39,6 +40,8 @@ _IANA_TIMEZONES = available_timezones()
 
 class ProactiveCareSettingsPayload(BaseModel):
     routine_cadence: RoutineCareCadence
+    psychological_contacts_paused: bool = False
+    psychological_signals_enabled: bool = False
     plan_follow_up_enabled: bool
     health_events_enabled: bool
     timezone: Annotated[
@@ -95,6 +98,19 @@ class ProactiveCareSettingsPayload(BaseModel):
     @field_serializer("quiet_hours_start", "quiet_hours_end", when_used="json")
     def serialize_quiet_time(self, value: time) -> str:
         return value.strftime("%H:%M")
+
+
+class UpcomingCarePlan(BaseModel):
+    id: UUID
+    summary: str
+    follow_up_at: datetime
+    revision: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class ProactiveCareSettingsView(ProactiveCareSettingsPayload):
+    upcoming_plans: list[UpcomingCarePlan] = Field(default_factory=list)
 
 
 class BehaviorCalibrationRequest(BaseModel):

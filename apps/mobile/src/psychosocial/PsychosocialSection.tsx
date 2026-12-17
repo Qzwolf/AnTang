@@ -190,7 +190,7 @@ export function PsychosocialSection({ api }: PsychosocialSectionProps) {
           <Text style={styles.description}>{instrument.instructions}</Text>
           {profile === null ? null : (
             <Text style={styles.metaText}>
-              上次填写：{formatDate(profile.assessedAt)} · 糖糖现在每周主动联系你约{' '}
+              上次填写：{formatDate(profile.assessedAt)} · 自评建议每 7 天最多联系{' '}
               {profile.weeklyContactLimit} 次
             </Text>
           )}
@@ -349,12 +349,12 @@ export function PsychosocialSection({ api }: PsychosocialSectionProps) {
           {profile === null ? (
             <Text style={styles.description}>
               还没填过。答完这 {questions.length + 1}{' '}
-              个问题，糖糖会按你的情况调整说话方式和主动联系的频率。
+              个问题，糖糖会参考你的回答调整说话方式，并建议一个回访上限。
             </Text>
           ) : (
             <View>
               <Text style={styles.description}>
-                糖糖现在每周主动联系你约 {profile.weeklyContactLimit} 次。
+                自评建议每 7 天最多联系 {profile.weeklyContactLimit} 次。你可以在「主动关怀」里手动调整。
               </Text>
               <Text style={styles.metaText}>
                 上次填写：{formatDate(profile.assessedAt)}

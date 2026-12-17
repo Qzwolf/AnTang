@@ -39,6 +39,7 @@ class ProactiveCareTaskKind(str, Enum):
     # 「血糖低到 3.2，他当时没觉得」之后隔几天回访一次：这一档最容易过去就忘，
     # 而它恰恰是下一次直接晕过去的前兆。同样没有穿戴导入也没有计划。
     DUAL_RISK_FOLLOW_UP = "dual_risk_follow_up"
+    DIARY_FOLLOW_UP = "diary_follow_up"
 
 
 class ProactiveCareTaskStatus(str, Enum):
@@ -49,6 +50,14 @@ class ProactiveCareTaskStatus(str, Enum):
     FAILED = "failed"
     EXPIRED = "expired"
     CANCELLED = "cancelled"
+
+
+PSYCHOLOGICAL_CONTACT_KINDS = (
+    ProactiveCareTaskKind.ROUTINE_CHECK_IN,
+    ProactiveCareTaskKind.BEHAVIOR_SIGNAL,
+    ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP,
+    ProactiveCareTaskKind.DIARY_FOLLOW_UP,
+)
 
 
 class RoutineCareCadence(str, Enum):
@@ -102,6 +111,21 @@ class ProactiveCareSettings(Base):
         default=RoutineCareCadence.DISABLED,
         server_default=RoutineCareCadence.DISABLED.value,
     )
+    psychological_signals_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(),
+    )
+    psychological_contacts_paused: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(),
+    )
+    last_psychological_pause_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    def blocks_psychological_contact(self, task: "ProactiveCareTask") -> bool:
+        return task.kind in PSYCHOLOGICAL_CONTACT_KINDS and (
+            self.psychological_contacts_paused
+            or (self.last_psychological_pause_at is not None
+                and task.created_at <= self.last_psychological_pause_at)
+        )
+
     plan_follow_up_enabled: Mapped[bool] = mapped_column(
         Boolean,
         default=True,
@@ -303,7 +327,7 @@ class ProactiveCareTask(Base):
             "AND care_plan_id IS NOT NULL AND care_plan_revision IS NOT NULL) OR "
             "(kind = 'behavior_signal' AND wearable_import_id IS NULL "
             "AND care_plan_id IS NULL AND care_plan_revision IS NULL) OR "
-            "(kind = 'dual_risk_follow_up' AND wearable_import_id IS NULL "
+            "(kind IN ('dual_risk_follow_up', 'diary_follow_up') AND wearable_import_id IS NULL "
             "AND care_plan_id IS NULL AND care_plan_revision IS NULL)",
             name="ck_proactive_care_tasks_source",
         ),

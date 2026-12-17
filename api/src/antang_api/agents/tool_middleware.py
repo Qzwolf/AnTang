@@ -258,7 +258,8 @@ class ToolPersistenceMiddleware(
                 tool_name=tool_name,
                 model_turn_index=model_turn_index,
                 tool_call_index=tool_call_index,
-                arguments=arguments,
+                # Keep the audit event, without a second copy of an unconfirmed draft.
+                arguments={} if tool_name == "propose_diary_cards" else arguments,
                 status=AgentToolCallStatus.RUNNING,
                 # 墙上时钟只记录真实起点；持续时间由单调时钟计算。
                 started_at=datetime.now(timezone.utc),

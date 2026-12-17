@@ -1,7 +1,7 @@
 """行为痕迹接进主动关怀：排队、去重、现算核对。
 
 测六件事：命中就排一个 task；同一个话题等着的任务不会排第二个；三天内提过的跳过；
-只扫最近一天有读数且开关打开的人；排队后痕迹消失就作废不发；额度用完直接作废、
+已授权的自报回避行为无需设备读数；排队后痕迹消失就作废不发；额度用完直接作废、
 不像日常问候那样重排。
 """
 
@@ -71,7 +71,7 @@ async def _create_user(prefix: str) -> UUID:
         await session.flush()
         settings = ProactiveCareSettings(
             user_id=user.id,
-            health_events_enabled=True,
+            psychological_signals_enabled=True,
             quiet_hours_start=time(0, 0),
             quiet_hours_end=time(0, 0),
         )
@@ -261,7 +261,7 @@ async def test_the_sweep_only_looks_at_recent_data_and_the_switch() -> None:
     async with session_factory() as session:
         settings = await session.get(ProactiveCareSettings, switched_off)
         assert settings is not None
-        settings.health_events_enabled = False
+        settings.psychological_signals_enabled = False
         await session.commit()
 
     async with session_factory() as session:
@@ -440,3 +440,76 @@ async def test_the_weekly_quota_is_not_rearranged_for_a_signal(
         assert finished is not None
         assert finished.status == ProactiveCareTaskStatus.EXPIRED
         assert finished.outcome_reason == "weekly_contact_limit_expired"
+
+
+async def test_confirmed_avoidance_needs_neither_heart_rate_nor_glucose(committed_user_id):
+    from antang_api.behavioral.service import record_behavior
+    async with session_factory() as session:
+        settings = await session.get(ProactiveCareSettings, committed_user_id)
+        assert settings is not None and not settings.health_events_enabled
+        assert not settings.psychological_signals_enabled
+        for days in (1, 4):
+            record_behavior(session, user_id=committed_user_id, kind="exercise_avoidance",
+                            note="因为担心没有散步", occurred_at=NOW - timedelta(days=days))
+        await session.flush()
+        query = select(ProactiveCareTask).where(ProactiveCareTask.user_id == committed_user_id)
+        await sweep_behavior_signals(session, now=NOW)
+        assert await session.scalar(query) is None
+        settings.psychological_signals_enabled = True
+        await session.flush()
+        await sweep_behavior_signals(session, now=NOW)
+        await session.flush()
+        tasks = (await session.scalars(query)).all()
+        assert [t.health_event_key for t in tasks] == [behavior_event_key("exercise_avoidance")]
+
+
+async def test_one_turn_counts_once_and_a_sent_signal_needs_new_evidence(committed_user_id):
+    from antang_api.behavioral.service import record_behavior
+    from antang_api.models import Message, MessageRole, MessageStatus
+
+    async with session_factory() as session:
+        prefs = await session.get(ProactiveCareSettings, committed_user_id)
+        assert prefs is not None
+        prefs.psychological_signals_enabled = True
+        message = Message(user_id=committed_user_id, role=MessageRole.USER,
+                          status=MessageStatus.COMPLETED, content="我没去散步，取消了约定。",
+                          completed_at=NOW)
+        session.add(message)
+        await session.flush()
+        for excerpt in ("没去散步", "取消了约定"):
+            record_behavior(session, user_id=committed_user_id, kind="exercise_avoidance",
+                            occurred_at=NOW - timedelta(hours=1), note=excerpt,
+                            source_message_id=message.id)
+        await session.flush()
+        assert not await queue_behavior_signals(session, user_id=committed_user_id, now=NOW)
+        record_behavior(session, user_id=committed_user_id, kind="exercise_avoidance",
+                        occurred_at=NOW - timedelta(days=1), note="前一天也没有去。")
+        await session.flush()
+        scheduled = await queue_behavior_signals(session, user_id=committed_user_id, now=NOW)
+        assert len(scheduled) == 1
+        task = await session.get(ProactiveCareTask, scheduled[0])
+        assert task and task.health_evidence and task.health_evidence["occurred"] == 2
+        task.status = ProactiveCareTaskStatus.COMPLETED
+        task.finished_at = NOW
+        await session.flush()
+        later = NOW + timedelta(days=4)
+        assert not await queue_behavior_signals(session, user_id=committed_user_id, now=later)
+        record_behavior(session, user_id=committed_user_id, kind="exercise_avoidance",
+                        occurred_at=later, note="另一次")
+        await session.flush()
+        assert len(await queue_behavior_signals(session, user_id=committed_user_id, now=later)) == 1
+
+
+async def test_resuming_does_not_requeue_pre_pause_observations(committed_user_id):
+    from antang_api.behavioral.service import record_behavior
+
+    async with session_factory() as session:
+        prefs = await session.get(ProactiveCareSettings, committed_user_id)
+        assert prefs
+        prefs.psychological_signals_enabled = True
+        prefs.last_psychological_pause_at = NOW - timedelta(hours=1)
+        for days in (2, 3):
+            record_behavior(session, user_id=committed_user_id, kind="exercise_avoidance",
+                            occurred_at=NOW - timedelta(days=days), note="暂停前的记录")
+        await session.flush()
+        assert not await queue_behavior_signals(session, user_id=committed_user_id, now=NOW)
