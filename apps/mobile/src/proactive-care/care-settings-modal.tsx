@@ -46,6 +46,34 @@ const cadenceOptions: { value: RoutineCareCadence; label: string }[] = [
   { value: 'weekly', label: '每周' },
 ];
 
+// 没做过量表、也没自己定过上限时，先按保守的三次算（与服务端
+// `proactive_care/quota.py` 的 DEFAULT_WEEKLY_LIMIT 一致）。
+const DEFAULT_WEEKLY_LIMIT = 3;
+const MAX_WEEKLY_LIMIT = 7;
+
+function manualContactLimit(settings: ProactiveCareSettings) {
+  return settings.weeklyContactLimitSource === 'patient' ? settings.weeklyContactLimit : null;
+}
+// 选「几点收到」时的起点：不固定的人先看到早上九点，比半夜合理。
+const DEFAULT_CHECK_IN_HOUR = 9;
+
+function clamp(value: number, low: number, high: number): number {
+  return Math.min(high, Math.max(low, value));
+}
+
+function hourLabel(hour: number): string {
+  return `${String(hour).padStart(2, '0')}:00`;
+}
+
+// 原本不固定时，按「加」落在九点、按「减」落在八点——先给一个像样的整点，
+// 而不是从九点再加一小时变成十点。
+function steppedHour(current: number | null, delta: 1 | -1): number {
+  if (current !== null) {
+    return clamp(current + delta, 0, 23);
+  }
+  return delta > 0 ? DEFAULT_CHECK_IN_HOUR : DEFAULT_CHECK_IN_HOUR - 1;
+}
+
 const permissionLabels: Record<PushPermission, string> = {
   undetermined: '尚未选择',
   denied: '系统通知已关闭，请到 Android 设置中开启',
@@ -95,6 +123,7 @@ export function CareSettingsModal({
   const [settings, setSettings] = useState<ProactiveCareSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [cancellingPlan, setCancellingPlan] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadAttempt, setLoadAttempt] = useState(0);
 
@@ -137,6 +166,8 @@ export function CareSettingsModal({
     try {
       const saved = await api.putProactiveCareSettings({
         routineCadence: settings.routineCadence,
+        psychologicalContactsPaused: settings.psychologicalContactsPaused,
+        psychologicalSignalsEnabled: settings.psychologicalSignalsEnabled,
         planFollowUpEnabled: settings.planFollowUpEnabled,
         healthEventsEnabled: settings.healthEventsEnabled,
         timezone: deviceTimeZone(),
@@ -144,6 +175,8 @@ export function CareSettingsModal({
         quietHoursEnd: settings.quietHoursEnd,
         healthNotificationPreviewEnabled:
           settings.healthNotificationPreviewEnabled,
+        weeklyContactLimit: manualContactLimit(settings),
+        checkInHour: settings.checkInHour,
       });
       setSettings(saved);
       onClose();
@@ -181,7 +214,23 @@ export function CareSettingsModal({
     }
   }
 
-  const disabled = loading || saving;
+  async function cancelAppointment(id: string, revision: number) {
+    setCancellingPlan(id);
+    setError(null);
+    try {
+      await api.cancelCarePlan(id, revision);
+      setSettings((current) => current === null ? null : ({
+        ...current,
+        upcomingPlans: current.upcomingPlans?.filter((plan) => plan.id !== id),
+      }));
+    } catch (reason) {
+      setError(errorMessage(reason));
+    } finally {
+      setCancellingPlan(null);
+    }
+  }
+
+  const disabled = loading || saving || cancellingPlan !== null;
 
   return (
     <Modal
@@ -242,6 +291,27 @@ export function CareSettingsModal({
             ) : (
               <>
                 <View style={styles.section}>
+                  {settings.psychologicalContactsPaused !== undefined ? (
+                    <>
+                      <SettingSwitch
+                        disabled={disabled}
+                        label="暂停主动心理联系"
+                        onValueChange={(value) => update({ psychologicalContactsPaused: value })}
+                        value={settings.psychologicalContactsPaused}
+                      />
+                      <Text style={styles.description}>
+                        暂停会取消待发的日记回访，并停止日常问候与心理线索回访。你仍可随时开聊。聊天中另约的计划、心率关怀由各自开关控制。
+                      </Text>
+                      <View style={styles.divider} />
+                    </>
+                  ) : null}
+                  {settings.psychologicalSignalsEnabled !== undefined && <>
+                    <SettingSwitch disabled={disabled} label="根据心理线索回访"
+                      onValueChange={(value) => update({ psychologicalSignalsEnabled: value })}
+                      value={settings.psychologicalSignalsEnabled} />
+                    <Text style={styles.description}>开启后，已确认的回避运动记录、反复测量或血糖异常时未察觉的记录，可能触发关怀。无需手环。自己约的日记回访不受此开关影响。</Text>
+                    <View style={styles.divider} />
+                  </>}
                   <Text style={styles.sectionTitle}>日常问候</Text>
                   <Text style={styles.description}>
                     选择你舒服的节奏。每次聊天后会重新计时，也会避开免打扰时间和刚聊完的时候。
@@ -272,11 +342,122 @@ export function CareSettingsModal({
                     })}
                   </View>
                   <Text selectable style={styles.description}>
-                    本周已主动联系 {settings.weeklyContactCount} 次
-                    {settings.weeklyContactLimit === null
-                      ? '，上限按沟通方式自评来算。'
-                      : ` · 上限 ${settings.weeklyContactLimit} 次。`}
+                    过去 7 天已主动联系 {settings.weeklyContactCount} 次。你主动发起的聊天可以随时继续。
                   </Text>
+                  <View style={styles.divider} />
+                  <Text style={styles.sectionTitle}>日常问候与心理回访上限</Text>
+                  <Text style={styles.description}>
+                    {settings.weeklyContactLimitSource === 'patient'
+                      ? '按你手动设置的上限。想让自评重新给建议，可以切回自动。'
+                      : '上限跟随沟通方式自评，未填写时默认 3 次。你可以手动选 1 至 7 次。'}
+                  </Text>
+                  <Text style={styles.description}>按连续 7 天计算。血糖监测设备的低血糖警报由设备单独设置。</Text>
+                  <View style={styles.stepperRow}>
+                    <Pressable
+                      accessibilityLabel="每周上限减一次"
+                      accessibilityRole="button"
+                      disabled={disabled || settings.weeklyContactLimit === 1}
+                      onPress={() =>
+                        update({
+                          weeklyContactLimit: clamp(
+                            (settings.weeklyContactLimit ??
+                              DEFAULT_WEEKLY_LIMIT) - 1,
+                            1,
+                            MAX_WEEKLY_LIMIT,
+                          ),
+                          weeklyContactLimitSource: 'patient',
+                        })
+                      }
+                      style={styles.stepperButton}
+                    >
+                      <Text style={styles.stepperButtonText}>−</Text>
+                    </Pressable>
+                    <Text selectable style={styles.stepperValue}>
+                      {settings.weeklyContactLimit === null
+                        ? '自动（默认 3 次）'
+                        : `上限 ${settings.weeklyContactLimit} 次`}
+                    </Text>
+                    <Pressable
+                      accessibilityLabel="每周上限加一次"
+                      accessibilityRole="button"
+                      disabled={disabled || settings.weeklyContactLimit === MAX_WEEKLY_LIMIT}
+                      onPress={() =>
+                        update({
+                          weeklyContactLimit: clamp(
+                            (settings.weeklyContactLimit ??
+                              DEFAULT_WEEKLY_LIMIT) + 1,
+                            1,
+                            MAX_WEEKLY_LIMIT,
+                          ),
+                          weeklyContactLimitSource: 'patient',
+                        })
+                      }
+                      style={styles.stepperButton}
+                    >
+                      <Text style={styles.stepperButtonText}>+</Text>
+                    </Pressable>
+                  </View>
+                  {settings.weeklyContactLimitSource === 'patient' ? (
+                    <Pressable
+                      accessibilityLabel="每周上限跟着沟通方式自评走"
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() =>
+                        update({
+                          weeklyContactLimit: null,
+                          weeklyContactLimitSource: 'assessment',
+                        })
+                      }
+                    >
+                      <Text style={styles.linkText}>跟着沟通方式自评走</Text>
+                    </Pressable>
+                  ) : null}
+                  <View style={styles.divider} />
+                  <Text style={styles.sectionTitle}>几点收到</Text>
+                  <Text style={styles.description}>
+                    {settings.checkInHour === null
+                      ? '现在没有固定时间，按你上次聊天的时间往后推。固定在整点更可预期，比随机弹消息省心。'
+                      : `固定在 ${hourLabel(settings.checkInHour)} 前后，按你手机的时区算。`}
+                  </Text>
+                  <View style={styles.stepperRow}>
+                    <Pressable
+                      accessibilityLabel="问候时间往前一小时"
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() =>
+                        update({ checkInHour: steppedHour(settings.checkInHour, -1) })
+                      }
+                      style={styles.stepperButton}
+                    >
+                      <Text style={styles.stepperButtonText}>−</Text>
+                    </Pressable>
+                    <Text selectable style={styles.stepperValue}>
+                      {settings.checkInHour === null
+                        ? '不固定'
+                        : hourLabel(settings.checkInHour)}
+                    </Text>
+                    <Pressable
+                      accessibilityLabel="问候时间往后一小时"
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() =>
+                        update({ checkInHour: steppedHour(settings.checkInHour, 1) })
+                      }
+                      style={styles.stepperButton}
+                    >
+                      <Text style={styles.stepperButtonText}>+</Text>
+                    </Pressable>
+                  </View>
+                  {settings.checkInHour !== null ? (
+                    <Pressable
+                      accessibilityLabel="取消固定问候时间"
+                      accessibilityRole="button"
+                      disabled={disabled}
+                      onPress={() => update({ checkInHour: null })}
+                    >
+                      <Text style={styles.linkText}>不固定了</Text>
+                    </Pressable>
+                  ) : null}
                   {settings.autoPaused ? (
                     <View style={styles.pausedCard}>
                       <Text style={styles.pausedText}>
@@ -291,6 +472,8 @@ export function CareSettingsModal({
                           void api
                             .putProactiveCareSettings({
                               routineCadence: 'daily',
+                              psychologicalContactsPaused: settings.psychologicalContactsPaused,
+                              psychologicalSignalsEnabled: settings.psychologicalSignalsEnabled,
                               planFollowUpEnabled: settings.planFollowUpEnabled,
                               healthEventsEnabled: settings.healthEventsEnabled,
                               timezone: deviceTimeZone(),
@@ -298,6 +481,8 @@ export function CareSettingsModal({
                               quietHoursEnd: settings.quietHoursEnd,
                               healthNotificationPreviewEnabled:
                                 settings.healthNotificationPreviewEnabled,
+                              weeklyContactLimit: manualContactLimit(settings),
+                              checkInHour: settings.checkInHour,
                             })
                             .then(
                               (saved) => {
@@ -324,8 +509,31 @@ export function CareSettingsModal({
                     value={settings.planFollowUpEnabled}
                   />
                   <Text style={styles.description}>
-                    只在聊天中明确约定的时间复盘你同意的计划，不会变成通用闹钟或服药提醒。
+                    在聊天里告诉我想约的时间和事情，例如“明天下午三点，再问问我昨晚的担心”。如果想等自己下次打开再聊，也可以直接结束对话。
                   </Text>
+                  {settings.upcomingPlans !== undefined ? (
+                    <>
+                      <Text style={styles.sectionTitle}>已约的回访与提醒</Text>
+                      {settings.upcomingPlans.length === 0 ? (
+                        <Text style={styles.description}>目前没有待进行的预约。</Text>
+                      ) : settings.upcomingPlans.map((plan) => (
+                        <View key={plan.id} style={styles.appointment}>
+                          <Text style={styles.sectionTitle}>{plan.summary}</Text>
+                          <Text style={styles.description}>
+                            {new Date(plan.followUpAt).toLocaleString('zh-CN', { timeZone: settings.timezone })}
+                          </Text>
+                          <Pressable
+                            accessibilityLabel={`取消预约：${plan.summary}`}
+                            accessibilityRole="button"
+                            disabled={disabled}
+                            onPress={() => void cancelAppointment(plan.id, plan.revision)}
+                          >
+                            <Text style={styles.linkText}>{cancellingPlan === plan.id ? '正在取消…' : '取消这次预约'}</Text>
+                          </Pressable>
+                        </View>
+                      ))}
+                    </>
+                  ) : null}
                 </View>
 
                 <View style={styles.section}>
@@ -641,6 +849,43 @@ const styles = StyleSheet.create({
   divider: {
     height: StyleSheet.hairlineWidth,
     backgroundColor: colors.line,
+  },
+  stepperRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+  },
+  stepperButton: {
+    minWidth: 44,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.line,
+    alignItems: 'center',
+  },
+  stepperButtonText: {
+    color: colors.text,
+    fontFamily: typefaces.sansMedium,
+    fontSize: 16,
+  },
+  stepperValue: {
+    flex: 1,
+    textAlign: 'center',
+    color: colors.text,
+    fontFamily: typefaces.sansMedium,
+    fontSize: 15,
+  },
+  linkText: {
+    color: colors.primary,
+    fontFamily: typefaces.sansMedium,
+    fontSize: 12,
+  },
+  appointment: {
+    gap: spacing.xs,
+    paddingVertical: spacing.sm,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.line,
   },
   statusCard: {
     flexDirection: 'row',

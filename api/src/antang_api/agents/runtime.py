@@ -1,6 +1,8 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TypedDict
 from uuid import UUID
+
+from antang_api.schemas.diary_cards import DiaryCards
 
 
 class ToolResponseError(RuntimeError):
@@ -21,6 +23,9 @@ class AgentContext:
     # Core 模型调用必须提供已经参与精确 token 计数的完整提示词。
     # 不直接调用 Core 模型的内部 Agent 可以留空。
     rendered_system_prompt: str | None = None
+    # Per-run buffer. Only the successful terminal event delivers a proposal.
+    diary_source: str = field(default="", repr=False, compare=False)
+    diary_proposals: list[DiaryCards] = field(default_factory=list, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.input_message_count < 0:

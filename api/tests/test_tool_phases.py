@@ -1,8 +1,8 @@
 """每个工具都必须有活动阶段配置，否则聊天流会在工具开始执行时整条失败。"""
 
 from antang_api.chat import TOOL_ACTIVITY_PHASES
+from antang_api.tools.diary_cards import propose_diary_cards
 from antang_api.tools import (
-    build_behavior_tools,
     build_care_plan_tool,
     build_glucose_read_tool,
     build_glucose_report_tool,
@@ -17,7 +17,7 @@ def test_every_registered_tool_has_an_activity_phase() -> None:
     """线上真的挂过：加了写血糖的工具、忘了配阶段，患者一发血糖就「回复失败」。"""
 
     tools = [
-        *build_behavior_tools(),
+        propose_diary_cards,
         build_care_plan_tool(),
         build_glucose_read_tool(),
         build_glucose_report_tool(),

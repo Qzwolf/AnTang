@@ -1,7 +1,11 @@
+import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { ApiClient } from "../api/client";
 import { FearBehaviorSection } from "../fear/FearBehaviorSection";
+import { FearDiary } from "../psychosocial/FearDiary";
+import { CaseGraphSection } from "../psychosocial/CaseGraphSection";
+import { DualRiskSection } from "../psychosocial/DualRiskSection";
 import { PsychosocialSection } from "../psychosocial/PsychosocialSection";
 import { colors, radii, spacing, typefaces } from "../ui/theme";
 
@@ -10,14 +14,28 @@ type Props = {
     ApiClient,
     | "getPsychosocialAssessment"
     | "getPsychosocialInstrument"
+    | "getWho5Instrument"
     | "recordPsychosocialAssessment"
+    | "getCaseGraph"
+    | "correctCaseNode"
+    | "deleteCaseNode"
+    | "correctFearBehaviorLog"
+    | "getDualRiskEntries"
     | "getFearSummary"
     | "getFearBehaviorLogs"
     | "getBeliefEvents"
+    | "getFearDiary"
+    | "reviewFearDiary"
+    | "saveFearDiary"
+    | "deleteFearDiary" | "completeChatReflection" | "bookDiaryFollowUp" | "cancelDiaryFollowUp"
+    | "getCgmSamples"
     | "deleteFearBehaviorLog"
     | "deleteBeliefEvent"
   >;
   onOpenCareSettings: () => void;
+  onOpenChat: () => void;
+  /** 在「血糖和你的感觉」里点一行：切到记录页并落到那一条。 */
+  onOpenRecord?: (measuredAt: string) => void;
   /** 切到「心理」时重建一次，刚在对话里记下的念头要立刻能看到。 */
   visible?: boolean;
 };
@@ -31,7 +49,16 @@ type Props = {
  * 为什么主动关怀也放在这里：它决定的是「糖糖什么时候来联系你」，跟沟通方式
  * 是同一件事的两面（频率 + 措辞），放在「我的」页会和账号设置混在一起。
  */
-export function MindScreen({ api, onOpenCareSettings, visible = true }: Props) {
+export function MindScreen({
+  api,
+  onOpenCareSettings,
+  onOpenChat,
+  onOpenRecord,
+  visible = true,
+}: Props) {
+  const [diaryRevision, setDiaryRevision] = useState(0);
+  const [cardsRevision, setCardsRevision] = useState(0);
+  const refreshDiary = () => setDiaryRevision(n => n + 1);
   // 用 key 让切回来时重新拉一次：量表上次填写时间、念头条数都会变。
   return (
     <ScrollView
@@ -47,9 +74,15 @@ export function MindScreen({ api, onOpenCareSettings, visible = true }: Props) {
         </Text>
       </View>
 
+      {visible && <FearDiary api={api} onOpenChat={onOpenChat} revision={diaryRevision}
+        onCardsRemoved={() => setCardsRevision(n => n + 1)} />}
+      <DualRiskSection api={api} onOpenRecord={onOpenRecord} />
+
+      <CaseGraphSection key={'graph-' + cardsRevision} api={api} onChanged={refreshDiary} />
+
       <PsychosocialSection api={api} />
 
-      <FearBehaviorSection api={api} mode="all" />
+      <FearBehaviorSection key={'logs-' + cardsRevision} api={api} mode="all" onChanged={refreshDiary} />
 
       <View style={styles.group}>
         <Pressable

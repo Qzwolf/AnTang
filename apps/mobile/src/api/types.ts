@@ -1,3 +1,5 @@
+import { parseCards, type ChatDiaryProposal } from './fear-diary';
+
 export type User = {
   id: string;
   username: string;
@@ -77,11 +79,15 @@ export type ChatAttachment = {
 };
 
 export type ChatMessage = {
+  diaryEntryId?: string;
+  diaryProposal?: ChatDiaryProposal;
   id: string;
   clientMessageId: string | null;
   role: MessageRole;
   status: MessageStatus;
   content: string;
+  /** 主动关怀消息的「为什么是我先开口」；患者自己的对话为 null。 */
+  proactiveReason: string | null;
   sources: ChatSource[];
   attachments: ChatAttachment[];
   createdAt: string;
@@ -94,7 +100,13 @@ export type MessageHistory = {
 };
 
 export type ProactiveCareNotificationData = {
-  kind: "routine_check_in" | "plan_follow_up" | "health_event";
+  kind:
+    | "routine_check_in"
+    | "plan_follow_up"
+    | "health_event"
+    | "behavior_signal"
+    | "dual_risk_follow_up"
+    | "diary_follow_up";
   messageId: string;
   deliveryId: string;
 };
@@ -106,6 +118,9 @@ export type RoutineCareCadence =
   | "weekly";
 
 export type ProactiveCareSettings = {
+  psychologicalSignalsEnabled?: boolean;
+  psychologicalContactsPaused?: boolean;
+  upcomingPlans?: { id: string; summary: string; followUpAt: string; revision: number }[];
   routineCadence: RoutineCareCadence;
   planFollowUpEnabled: boolean;
   healthEventsEnabled: boolean;
@@ -113,20 +128,35 @@ export type ProactiveCareSettings = {
   quietHoursStart: string;
   quietHoursEnd: string;
   healthNotificationPreviewEnabled: boolean;
-  /** 本周已经主动联系过几次（服务端按自然周算）。 */
+  /** 过去连续七天已发起的联系。 */
   weeklyContactCount: number;
-  /** 量表给的每周上限；没做过量表时为空。 */
+  /** 每周上限（生效值）：患者自己定的，或者按量表算的。 */
   weeklyContactLimit: number | null;
+  /** 这个上限是谁定的：patient = 患者自己填的，assessment = 按评估结果。 */
+  weeklyContactLimitSource: "patient" | "assessment";
+  /** 日常问候落在本地几点（整点）；null = 沿用滚动时间。 */
+  checkInHour: number | null;
   /** 因为连续没回应，系统替用户暂停了日常问候。 */
   autoPaused: boolean;
   autoDowngradedAt: string | null;
 };
 
 /** 用户可以改的部分；次数与自动暂停是服务端算出来的，提交时不带。 */
-export type ProactiveCareSettingsInput = Omit<
-  ProactiveCareSettings,
-  "weeklyContactCount" | "weeklyContactLimit" | "autoPaused" | "autoDowngradedAt"
->;
+export type ProactiveCareSettingsInput = {
+  psychologicalSignalsEnabled?: boolean;
+  psychologicalContactsPaused?: boolean;
+  routineCadence: RoutineCareCadence;
+  planFollowUpEnabled: boolean;
+  healthEventsEnabled: boolean;
+  timezone: string;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  healthNotificationPreviewEnabled: boolean;
+  /** null = 交回量表算（不自己定）。 */
+  weeklyContactLimit: number | null;
+  /** null = 不固定整点，按滚动时间。 */
+  checkInHour: number | null;
+};
 
 export type HealthProfileCard = {
   id: string;
@@ -472,6 +502,7 @@ export type AgentActivityEvent = {
 };
 
 export type MessageCompletedEvent = {
+  diaryProposal?: ChatDiaryProposal;
   type: "message_completed";
   inputTokens: number;
   outputTokens: number;
@@ -849,6 +880,10 @@ function parseMessage(value: unknown): ChatMessage {
     role,
     status: status as MessageStatus,
     content: data.content,
+    proactiveReason:
+      data.proactive_reason === undefined || data.proactive_reason === null
+        ? null
+        : stringValue(data.proactive_reason, "message.proactive_reason"),
     sources: parseSources(data.sources, "message.sources"),
     attachments: Array.isArray(data.attachments)
       ? data.attachments.map((attachment, index) =>
@@ -916,7 +951,11 @@ export function parseProactiveCareNotificationData(
 ): ProactiveCareNotificationData {
   const data = objectValue(value, "notification");
   const kind = stringValue(data.kind, "notification.kind");
-  if (!["routine_check_in", "plan_follow_up", "health_event"].includes(kind)) {
+  if (
+    !["routine_check_in", "plan_follow_up", "health_event", "behavior_signal", "dual_risk_follow_up", "diary_follow_up"].includes(
+      kind,
+    )
+  ) {
     throw new Error("notification.kind 无效");
   }
   return {
@@ -939,6 +978,19 @@ export function parseProactiveCareSettings(
   }
   return {
     routineCadence: cadence as RoutineCareCadence,
+    psychologicalSignalsEnabled: data.psychological_signals_enabled === undefined
+      ? undefined : booleanValue(data.psychological_signals_enabled, "care settings.psychological_signals_enabled"),
+    psychologicalContactsPaused: data.psychological_contacts_paused === undefined
+      ? undefined : booleanValue(data.psychological_contacts_paused, "care settings.psychological_contacts_paused"),
+    upcomingPlans: Array.isArray(data.upcoming_plans) ? data.upcoming_plans.map((value: unknown) => {
+      const plan = objectValue(value, "care plan");
+      return {
+        id: stringValue(plan.id, "care plan.id"),
+        summary: stringValue(plan.summary, "care plan.summary"),
+        followUpAt: zonedDateTimeValue(plan.follow_up_at, "care plan.follow_up_at"),
+        revision: integerValue(plan.revision, "care plan.revision"),
+      };
+    }) : undefined,
     planFollowUpEnabled: booleanValue(
       data.plan_follow_up_enabled,
       "care settings.plan_follow_up_enabled",
@@ -976,6 +1028,13 @@ export function parseProactiveCareSettings(
             data.weekly_contact_limit,
             "care settings.weekly_contact_limit",
           ),
+    // 老后端没有这两个字段：按「跟着评估走、不固定整点」处理。
+    weeklyContactLimitSource:
+      data.weekly_contact_limit_source === "patient" ? "patient" : "assessment",
+    checkInHour:
+      data.check_in_hour === null || data.check_in_hour === undefined
+        ? null
+        : integerValue(data.check_in_hour, "care settings.check_in_hour"),
     autoPaused: data.auto_paused === true,
     autoDowngradedAt:
       typeof data.auto_downgraded_at === "string"
@@ -1762,6 +1821,9 @@ export type PsychosocialAssessmentInput = {
   assessedAt: string;
   // 逐题选择：百分比也照传（兼容还没升级的后端），但真正算分的是服务端。
   answers: { id: string; value: number }[];
+  // 世界卫生组织那五道（WHO-5）是选填的附加块，搭在同一次评估里交上去：
+  // 服务端单独给它一张分数，不与恐惧分量表混在一起。没答就整个不传。
+  who5Answers?: { id: string; value: number }[];
 };
 
 export type InstrumentOption = { value: number; label: string };
@@ -2096,6 +2158,12 @@ export function parseChatStreamEvent(value: unknown): ChatStreamEvent {
     case "message_completed":
       return {
         type,
+        ...(data.diary_proposal == null ? {} : {
+          diaryProposal: {
+            ...parseCards(data.diary_proposal),
+            source_message_id: uuidValue(objectValue(data.diary_proposal, "diary_proposal").source_message_id, "source_message_id"),
+          },
+        }),
         inputTokens: integerValue(data.input_tokens, "input_tokens"),
         outputTokens: integerValue(data.output_tokens, "output_tokens"),
         sources: parseSources(data.sources, "sources"),
@@ -2638,4 +2706,94 @@ export function parseGlucoseReports(value: unknown): GlucoseReport[] {
   const items = data.items;
   if (!Array.isArray(items)) return [];
   return items.map(parseGlucoseReport);
+}
+
+export type CaseGraphNode = {
+  id: string;
+  layer: 'cognitive' | 'affective';
+  kindLabel: string;
+  text: string;
+  intensity: number | null;
+};
+
+export type CaseGraphEdge = {
+  fromNodeId: string;
+  toNodeId: string;
+  relationLabel: string;
+  note: string | null;
+};
+
+export type CaseGraph = {
+  nodes: CaseGraphNode[];
+  edges: CaseGraphEdge[];
+};
+
+/**
+ * 服务端会给中文标签；读不到的字段退回空串，让界面少一行而不是整页报错。
+ */
+export function parseCaseGraph(value: unknown): CaseGraph {
+  const data = objectValue(value, 'case graph');
+  const rawNodes = Array.isArray(data.nodes) ? data.nodes : [];
+  const rawEdges = Array.isArray(data.edges) ? data.edges : [];
+  return {
+    nodes: rawNodes.map((item) => {
+      const node = objectValue(item, 'case graph node');
+      return {
+        id: String(node.id ?? ''),
+        layer: node.layer === 'affective' ? 'affective' : 'cognitive',
+        kindLabel: String(node.kind_label ?? ''),
+        text: String(node.text ?? ''),
+        intensity: typeof node.intensity === 'number' ? node.intensity : null,
+      };
+    }),
+    edges: rawEdges.map((item) => {
+      const edge = objectValue(item, 'case graph edge');
+      return {
+        fromNodeId: String(edge.from_node_id ?? ''),
+        toNodeId: String(edge.to_node_id ?? ''),
+        relationLabel: String(edge.relation_label ?? ''),
+        note: typeof edge.note === 'string' ? edge.note : null,
+      };
+    }),
+  };
+}
+
+/** 一次「当时血糖多少」与「当时有没有感觉」的对照。 */
+export type DualRiskLabel = 'both' | 'silent' | 'felt_only' | 'neither';
+
+export type DualRiskEntry = {
+  id: string;
+  measuredAt: string;
+  valueMgDl: number | null;
+  label: DualRiskLabel;
+  labelText: string;
+};
+
+const DUAL_RISK_LABELS: readonly string[] = [
+  'both',
+  'silent',
+  'felt_only',
+  'neither',
+];
+
+/**
+ * 服务端已经把标签算好了（`label`）并给了一句第二人称的话（`label_text`）。
+ * 认不出的标签退回 `neither`：宁可显示得平淡，也不要照着未知值编一个结论。
+ */
+export function parseDualRiskEntries(value: unknown): DualRiskEntry[] {
+  const data = objectValue(value, 'dual risk');
+  const items = Array.isArray(data.entries) ? data.entries : [];
+  return items.map((item) => {
+    const entry = objectValue(item, 'dual risk entry');
+    const rawLabel = String(entry.label ?? '');
+    return {
+      id: String(entry.id ?? ''),
+      measuredAt: String(entry.measured_at ?? ''),
+      valueMgDl: typeof entry.value_mg_dl === 'number' ? entry.value_mg_dl : null,
+      label: (DUAL_RISK_LABELS.includes(rawLabel)
+        ? rawLabel
+        : 'neither') as DualRiskLabel,
+      labelText: String(entry.label_text ?? ''),
+    };
+  });
 }

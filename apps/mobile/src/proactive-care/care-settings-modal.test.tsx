@@ -29,6 +29,8 @@ const settings: ProactiveCareSettings = {
   healthNotificationPreviewEnabled: false,
   weeklyContactCount: 3,
   weeklyContactLimit: 4,
+  weeklyContactLimitSource: 'assessment',
+  checkInHour: null,
   autoPaused: false,
   autoDowngradedAt: null,
 };
@@ -36,7 +38,11 @@ const settings: ProactiveCareSettings = {
 describe('CareSettingsModal', () => {
   test('loads settings without requesting notification permission', async () => {
     const api = {
-      getProactiveCareSettings: jest.fn().mockResolvedValue(settings),
+      getProactiveCareSettings: jest.fn().mockResolvedValue({
+        ...settings, psychologicalContactsPaused: true, psychologicalSignalsEnabled: false,
+        upcomingPlans: [{ id: 'one', summary: '聊聊昨晚的担心', followUpAt: '2026-12-08T09:00:00Z', revision: 3 }],
+      }),
+      cancelCarePlan: jest.fn().mockResolvedValue(undefined),
       putProactiveCareSettings: jest.fn(),
     } as unknown as ApiClient;
     const requestNotificationPermission = jest.fn();
@@ -67,12 +73,13 @@ describe('CareSettingsModal', () => {
     expect(requestNotificationPermission).not.toHaveBeenCalled();
     expect(enableBackgroundHealth).not.toHaveBeenCalled();
     expect(tree!.root.findByProps({ children: '每三天（推荐）' })).toBeTruthy();
-    expect(
-      tree!.root.findByProps({
-        children:
-          '只在聊天中明确约定的时间复盘你同意的计划，不会变成通用闹钟或服药提醒。',
-      }),
-    ).toBeTruthy();
+    expect(tree!.root.findByProps({ accessibilityLabel: '暂停主动心理联系' }).props.value).toBe(true);
+    expect(tree!.root.findByProps({ accessibilityLabel: '根据心理线索回访' }).props.value).toBe(false);
+    await act(async () => {
+      tree!.root.findByProps({ accessibilityLabel: '取消预约：聊聊昨晚的担心' }).props.onPress();
+    });
+    expect(api.cancelCarePlan).toHaveBeenCalledWith('one', 3);
+    expect(tree!.root.findByProps({ children: '目前没有待进行的预约。' })).toBeTruthy();
     expect(
       tree!.root.findByProps({
         children:
@@ -122,7 +129,7 @@ describe('CareSettingsModal', () => {
       .map((node) => node.props.children)
       .flat(Infinity)
       .join('');
-    expect(text).toContain('本周已主动联系 3 次');
+    expect(text).toContain('过去 7 天已主动联系 3 次');
     expect(text).toContain('上限 4 次');
     expect(
       tree!.root.findAllByProps({ accessibilityLabel: '继续接收日常问候' }),
@@ -297,7 +304,140 @@ describe('CareSettingsModal', () => {
       quietHoursStart: '21:30',
       quietHoursEnd: '07:15',
       healthNotificationPreviewEnabled: true,
+      weeklyContactLimit: null,
+      checkInHour: null,
     });
+    act(() => tree!.unmount());
+  });
+
+  test('lets the patient decide the cap and the hour instead of the scale', async () => {
+    const api = {
+      getProactiveCareSettings: jest
+        .fn()
+        .mockResolvedValue({ ...settings, weeklyContactLimit: null }),
+      putProactiveCareSettings: jest
+        .fn()
+        .mockImplementation((value: ProactiveCareSettings) =>
+          Promise.resolve(value),
+        ),
+    } as unknown as ApiClient;
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    let tree: ReturnType<typeof create>;
+
+    await act(async () => {
+      tree = create(
+        <CareSettingsModal
+          api={api}
+          backgroundHealthEnabling={false}
+          backgroundHealthDisabling={false}
+          backgroundHealthError={null}
+          backgroundHealthStatus="disabled"
+          notificationPermission="granted"
+          notificationRegistrationFailed={false}
+          notificationRequesting={false}
+          onClose={jest.fn()}
+          onEnableBackgroundHealth={jest.fn()}
+          onDisableBackgroundHealth={jest.fn()}
+          onRequestNotificationPermission={jest.fn()}
+          visible
+        />,
+      );
+    });
+
+    // 自动模式默认 3 次，第一次调节切换到手动模式。
+    act(() => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '每周上限加一次' })
+        .props.onPress();
+    });
+    expect(JSON.stringify(tree!.toJSON())).toContain('4 次');
+    for (let cap = 5; cap <= 7; cap += 1) {
+      act(() => {
+        tree!.root.findByProps({ accessibilityLabel: '每周上限加一次' }).props.onPress();
+      });
+    }
+    expect(tree!.root.findByProps({ accessibilityLabel: '每周上限加一次' }).props.disabled).toBe(true);
+
+    // 问候时间默认「不固定」，第一次按加号落在早上九点（不是半夜）。
+    act(() => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '问候时间往后一小时' })
+        .props.onPress();
+    });
+    expect(JSON.stringify(tree!.toJSON())).toContain('09:00');
+
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '保存关怀设置' })
+        .props.onPress();
+    });
+
+    expect(api.putProactiveCareSettings).toHaveBeenCalledWith({
+      routineCadence: 'disabled',
+      planFollowUpEnabled: true,
+      healthEventsEnabled: false,
+      timezone,
+      quietHoursStart: '22:00',
+      quietHoursEnd: '08:00',
+      healthNotificationPreviewEnabled: false,
+      weeklyContactLimit: 7,
+      checkInHour: 9,
+    });
+    act(() => tree!.unmount());
+  });
+
+  test('hands the cap back to the assessment when the patient says so', async () => {
+    const api = {
+      getProactiveCareSettings: jest.fn().mockResolvedValue(settings),
+      putProactiveCareSettings: jest
+        .fn()
+        .mockImplementation((value: ProactiveCareSettings) =>
+          Promise.resolve(value),
+        ),
+    } as unknown as ApiClient;
+    let tree: ReturnType<typeof create>;
+
+    await act(async () => {
+      tree = create(
+        <CareSettingsModal
+          api={api}
+          backgroundHealthEnabling={false}
+          backgroundHealthDisabling={false}
+          backgroundHealthError={null}
+          backgroundHealthStatus="disabled"
+          notificationPermission="granted"
+          notificationRegistrationFailed={false}
+          notificationRequesting={false}
+          onClose={jest.fn()}
+          onEnableBackgroundHealth={jest.fn()}
+          onDisableBackgroundHealth={jest.fn()}
+          onRequestNotificationPermission={jest.fn()}
+          visible
+        />,
+      );
+    });
+
+    // 是评估算出来的时候没有「交回去」这个链接；先自己定一次，再交回去。
+    act(() => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '每周上限加一次' })
+        .props.onPress();
+    });
+    act(() => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '每周上限跟着沟通方式自评走' })
+        .props.onPress();
+    });
+
+    await act(async () => {
+      tree!.root
+        .findByProps({ accessibilityLabel: '保存关怀设置' })
+        .props.onPress();
+    });
+
+    expect(api.putProactiveCareSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ weeklyContactLimit: null }),
+    );
     act(() => tree!.unmount());
   });
 

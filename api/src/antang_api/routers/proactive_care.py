@@ -3,36 +3,86 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.database import get_session, lock_user_conversation
 from antang_api.models import (
-    Conversation,
+    CarePlan,
+    CarePlanStatus,
     LoginSession,
     Message,
-    MessageRole,
     ProactiveCareSettings,
+    ProactiveCareTask,
+    ProactiveCareTaskKind,
+    ProactiveCareTaskStatus,
     PushDelivery,
     PushDeliveryStatus,
     PushInstallation,
     PushPermissionState,
     RoutineCareCadence,
 )
+from antang_api.proactive_care.quota import weekly_quota
+from antang_api.models.proactive_care import PSYCHOLOGICAL_CONTACT_KINDS
 from antang_api.psychosocial.store import read_latest_assessment
 from antang_api.routers.auth import (
     AuthenticatedSession,
     get_authenticated_session,
     unauthorized,
 )
-from antang_api.proactive_care.service import schedule_routine_check_in
+from antang_api.proactive_care.service import cancel_scheduled_plan_tasks, schedule_routine_check_in
 from antang_api.schemas.proactive_care import (
+    BehaviorCalibrationRequest,
     ProactiveCareSettingsPayload,
+    ProactiveCareSettingsView,
+    UpcomingCarePlan,
     PushInstallationRequest,
 )
 
 router = APIRouter(prefix="/api/v1/proactive-care", tags=["proactive-care"])
+
+
+def _upcoming_plans(user_id: UUID):
+    return (
+        select(CarePlan).where(
+            CarePlan.user_id == user_id,
+            CarePlan.status == CarePlanStatus.ACTIVE,
+            select(ProactiveCareTask.id).where(
+                ProactiveCareTask.care_plan_id == CarePlan.id,
+                ProactiveCareTask.care_plan_revision == CarePlan.revision,
+                ProactiveCareTask.status.in_((ProactiveCareTaskStatus.SCHEDULED, ProactiveCareTaskStatus.RUNNING)),
+                ProactiveCareTask.expires_at > datetime.now(timezone.utc),
+            ).exists(),
+        ).order_by(CarePlan.follow_up_at, CarePlan.id)
+    )
+
+
+@router.delete("/plans/{plan_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def cancel_appointment(
+    plan_id: UUID,
+    revision: int,
+    authenticated: Annotated[AuthenticatedSession, Depends(get_authenticated_session)],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> Response:
+    user_id = authenticated.user.id
+    await lock_user_conversation(session, user_id)
+    plan = await session.scalar(select(CarePlan).where(
+        CarePlan.id == plan_id, CarePlan.user_id == user_id,
+    ).with_for_update())
+    if plan is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "找不到这次预约")
+    if plan.status == CarePlanStatus.CANCELLED:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    if plan.revision != revision or await session.scalar(_upcoming_plans(user_id).where(CarePlan.id == plan_id)) is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "预约已变更或结束，请重新打开设置查看")
+    now = datetime.now(timezone.utc)
+    await cancel_scheduled_plan_tasks(session, plan.id, now)
+    plan.status = CarePlanStatus.CANCELLED
+    plan.resolved_at = now
+    plan.revision += 1
+    await session.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 async def _with_budget(
@@ -46,23 +96,26 @@ async def _with_budget(
     用户看不到次数才会觉得被打扰是随机的；看见了才觉得可控。
     """
 
-    payload = ProactiveCareSettingsPayload.model_validate(care_settings)
+    payload = ProactiveCareSettingsView.model_validate(care_settings)
+    plans = await session.scalars(_upcoming_plans(user_id))
+    payload.upcoming_plans = [UpcomingCarePlan.model_validate(plan) for plan in plans]
     profile = await read_latest_assessment(session, user_id)
-    payload.weekly_contact_limit = (
-        profile.weekly_contact_limit if profile is not None else None
-    )
-    count = await session.scalar(
-        select(func.count())
-        .select_from(Message)
-        .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(
-            Message.user_id == user_id,
-            Message.role == MessageRole.ASSISTANT,
-            Conversation.kind == "care",
-            Message.created_at >= datetime.now(timezone.utc) - timedelta(days=7),
+    if care_settings.weekly_contact_limit is None:
+        # 患者没自己定，就把评估算出来的剂量显示给他看，并说明是评估给的。
+        payload.weekly_contact_limit = (
+            profile.weekly_contact_limit if profile is not None else None
         )
+        payload.weekly_contact_limit_source = "assessment"
+    else:
+        payload.weekly_contact_limit_source = "patient"
+    quota = await weekly_quota(
+        session,
+        user_id=user_id,
+        now=datetime.now(timezone.utc),
+        profile=profile,
+        preferred=care_settings.weekly_contact_limit,
     )
-    payload.weekly_contact_count = int(count or 0)
+    payload.weekly_contact_count = quota.used
     payload.auto_paused = (
         care_settings.routine_cadence == RoutineCareCadence.DISABLED
         and care_settings.auto_paused_at is not None
@@ -72,7 +125,7 @@ async def _with_budget(
 
 
 
-@router.get("/settings", response_model=ProactiveCareSettingsPayload)
+@router.get("/settings", response_model=ProactiveCareSettingsView)
 async def get_care_settings(
     authenticated: Annotated[
         AuthenticatedSession,
@@ -96,9 +149,9 @@ async def get_care_settings(
     )
 
 
-@router.put("/settings", response_model=ProactiveCareSettingsPayload)
+@router.put("/settings", response_model=ProactiveCareSettingsView)
 async def put_care_settings(
-    request: ProactiveCareSettingsPayload,
+    request: ProactiveCareSettingsView,
     authenticated: Annotated[
         AuthenticatedSession,
         Depends(get_authenticated_session),
@@ -118,6 +171,17 @@ async def put_care_settings(
         )
 
     previous_cadence = care_settings.routine_cadence
+    previous_check_in_hour = care_settings.check_in_hour
+    if "psychological_contacts_paused" in request.model_fields_set:
+        if request.psychological_contacts_paused and not care_settings.psychological_contacts_paused:
+            now = datetime.now(timezone.utc)
+            care_settings.last_psychological_pause_at = now
+            await session.execute(update(ProactiveCareTask).where(
+                ProactiveCareTask.user_id == authenticated.user.id,
+                ProactiveCareTask.kind.in_(PSYCHOLOGICAL_CONTACT_KINDS),
+                ProactiveCareTask.status == ProactiveCareTaskStatus.SCHEDULED,
+            ).values(status=ProactiveCareTaskStatus.CANCELLED, outcome_reason="psychological_pause", finished_at=now))
+        care_settings.psychological_contacts_paused = request.psychological_contacts_paused
     care_settings.routine_cadence = request.routine_cadence
     if (
         request.routine_cadence != RoutineCareCadence.DISABLED
@@ -127,11 +191,24 @@ async def put_care_settings(
         care_settings.auto_paused_at = None
         care_settings.auto_downgraded_at = None
         care_settings.unanswered_contacts = 0
+    if "psychological_signals_enabled" in request.model_fields_set:
+        if care_settings.psychological_signals_enabled and not request.psychological_signals_enabled:
+            await session.execute(update(ProactiveCareTask).where(
+                ProactiveCareTask.user_id == authenticated.user.id,
+                ProactiveCareTask.kind.in_((ProactiveCareTaskKind.BEHAVIOR_SIGNAL, ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP)),
+                ProactiveCareTask.status == ProactiveCareTaskStatus.SCHEDULED,
+            ).values(status=ProactiveCareTaskStatus.CANCELLED, outcome_reason="signals_disabled",
+                     finished_at=datetime.now(timezone.utc)))
+        care_settings.psychological_signals_enabled = request.psychological_signals_enabled
     care_settings.plan_follow_up_enabled = request.plan_follow_up_enabled
     care_settings.health_events_enabled = request.health_events_enabled
     care_settings.timezone = request.timezone
     care_settings.quiet_hours_start = request.quiet_hours_start
     care_settings.quiet_hours_end = request.quiet_hours_end
+    # null = 交回给评估决定；非空就是患者自己定的次数（schema 已限制 1–7）。
+    care_settings.weekly_contact_limit = request.weekly_contact_limit
+    # 几点收到问候：患者自己定的整点。改了就要把已经排好的下一次重排。
+    care_settings.check_in_hour = request.check_in_hour
     care_settings.health_notification_preview_enabled = (
         request.health_notification_preview_enabled
     )
@@ -140,6 +217,49 @@ async def put_care_settings(
         user_id=authenticated.user.id,
         after=datetime.now(timezone.utc),
         reset_existing=previous_cadence != request.routine_cadence,
+        realign_existing=previous_check_in_hour != request.check_in_hour,
+    )
+    await session.commit()
+    return await _with_budget(
+        session,
+        care_settings=care_settings,
+        user_id=authenticated.user.id,
+    )
+
+
+@router.put(
+    "/behavior-calibration",
+    response_model=ProactiveCareSettingsView,
+)
+async def put_behavior_calibration(
+    request: BehaviorCalibrationRequest,
+    authenticated: Annotated[
+        AuthenticatedSession,
+        Depends(get_authenticated_session),
+    ],
+    session: Annotated[AsyncSession, Depends(get_session)],
+) -> ProactiveCareSettingsPayload:
+    """开始一段只记不发的校准期；`days=0` 立刻结束。
+
+    阈值是我按公开研究定的，没在真人身上验证过。先记一周、一条都不发，看它本来会
+    触发几次：如果一周十几次，那不是他的问题，是阈值的问题。校准期内命中的每一条
+    都会落进 `behavior_signal_records`，`dispatched=false`。
+    """
+
+    await lock_user_conversation(session, authenticated.user.id)
+    care_settings = await session.scalar(
+        select(ProactiveCareSettings)
+        .where(ProactiveCareSettings.user_id == authenticated.user.id)
+        .with_for_update()
+    )
+    if care_settings is None:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="主动关怀设置不存在",
+        )
+    now = datetime.now(timezone.utc)
+    care_settings.behavior_calibration_until = (
+        None if request.days == 0 else now + timedelta(days=request.days)
     )
     await session.commit()
     return await _with_budget(

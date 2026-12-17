@@ -3,6 +3,7 @@ import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 
 import type { TokenStore } from "../auth/token-store";
+import { parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type ActionKind, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
 import { consumeChatStream } from "./ndjson";
 import {
   parseAuthResult,
@@ -46,6 +47,10 @@ import {
   type ApplicationStatus,
   type RegistrationOptions,
   type PsychosocialProfile,
+  type CaseGraph,
+  parseCaseGraph,
+  type DualRiskEntry,
+  parseDualRiskEntries,
   parsePsychosocialProfile,
   type PsychosocialAssessmentInput,
   type PsychosocialInstrument,
@@ -86,6 +91,16 @@ import {
   parseCgmImportResult,
   parseCgmSeries,
 } from "./types";
+import {
+  parseActivityLogEntry,
+  parseActivityLogs,
+  parseSleepLogEntry,
+  parseSleepLogs,
+  type ActivityIntensity,
+  type ActivityKind,
+  type ActivityLogEntry,
+  type SleepLogEntry,
+} from "./logs";
 
 export type FetchFunction = (
   input: string | URL,
@@ -711,6 +726,14 @@ export class ApiClient {
     return parseProactiveCareSettings(await responseJson(response));
   }
 
+  async cancelCarePlan(id: string, revision: number): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/proactive-care/plans/${encodeURIComponent(id)}?revision=${revision}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
   async putProactiveCareSettings(
     settings: ProactiveCareSettingsInput,
   ): Promise<ProactiveCareSettings> {
@@ -720,6 +743,8 @@ export class ApiClient {
         method: "PUT",
         body: JSON.stringify({
           routine_cadence: settings.routineCadence,
+          psychological_contacts_paused: settings.psychologicalContactsPaused,
+          psychological_signals_enabled: settings.psychologicalSignalsEnabled,
           plan_follow_up_enabled: settings.planFollowUpEnabled,
           health_events_enabled: settings.healthEventsEnabled,
           timezone: settings.timezone,
@@ -727,6 +752,9 @@ export class ApiClient {
           quiet_hours_end: settings.quietHoursEnd,
           health_notification_preview_enabled:
             settings.healthNotificationPreviewEnabled,
+          // 两个可以自己定的数：null 表示「交回量表算 / 不固定整点」。
+          weekly_contact_limit: settings.weeklyContactLimit,
+          check_in_hour: settings.checkInHour,
         }),
       },
     );
@@ -1080,6 +1108,86 @@ export class ApiClient {
     if (!response.ok) throw await this.apiError(response);
   }
 
+  async getActivityLogs(days = 7, signal?: AbortSignal): Promise<ActivityLogEntry[]> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/activity-logs?days=${days}`,
+      { signal },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseActivityLogs(await responseJson(response));
+  }
+
+  async recordActivityLog(input: {
+    performedAt: string;
+    kind: ActivityKind;
+    minutes: number;
+    intensity: ActivityIntensity;
+    note?: string | null;
+  }): Promise<ActivityLogEntry> {
+    const response = await this.authorizedFetch(
+      "/api/v1/health-profile/activity-logs",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          performed_at: input.performedAt,
+          kind: input.kind,
+          minutes: input.minutes,
+          intensity: input.intensity,
+          ...(input.note === undefined ? {} : { note: input.note }),
+        }),
+      },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseActivityLogEntry(await responseJson(response));
+  }
+
+  async deleteActivityLog(id: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/activity-logs/${id}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async getSleepLogs(days = 7, signal?: AbortSignal): Promise<SleepLogEntry[]> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/sleep-logs?days=${days}`,
+      { signal },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseSleepLogs(await responseJson(response));
+  }
+
+  async recordSleepLog(input: {
+    fellAsleepAt: string;
+    wokeAt: string;
+    note?: string | null;
+  }): Promise<SleepLogEntry> {
+    const response = await this.authorizedFetch(
+      "/api/v1/health-profile/sleep-logs",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fell_asleep_at: input.fellAsleepAt,
+          woke_at: input.wokeAt,
+          ...(input.note === undefined ? {} : { note: input.note }),
+        }),
+      },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseSleepLogEntry(await responseJson(response));
+  }
+
+  async deleteSleepLog(id: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/sleep-logs/${id}`,
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
   /**
    * 导出患者自己的全部记录。返回原文 + 服务器给的 content-disposition，
    * 文件名解析、落盘与分享交给调用方，这样 API 层不依赖 expo-file-system。
@@ -1143,12 +1251,117 @@ export class ApiClient {
     return parsePsychosocialInstrument(await responseJson(response));
   }
 
+  /**
+   * 世界卫生组织五项身心健康指数（WHO-5）的题库。
+   *
+   * 与恐惧那份题库分开取：老后端没有这条路由，取不到就不显示这一块，
+   * 不能因为一个选填的附加问卷把整页打黑。
+   */
+  async getWho5Instrument(): Promise<PsychosocialInstrument> {
+    const response = await this.authorizedFetch(
+      '/api/v1/health-profile/psychosocial-instrument/who5',
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parsePsychosocialInstrument(await responseJson(response));
+  }
+
   async getPsychosocialAssessment(): Promise<PsychosocialProfile | null> {
     const response = await this.authorizedFetch(
       '/api/v1/health-profile/psychosocial-assessment',
     );
     if (!response.ok) throw await this.apiError(response);
     return parsePsychosocialProfile(await responseJson(response));
+  }
+
+  async getFearDiary() {
+    const response = await this.authorizedFetch('/api/v1/fear-diary');
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntries(await responseJson(response));
+  }
+
+  async reviewFearDiary(draft: ReviewInput) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/review', {
+      method: 'POST', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseReview(await responseJson(response));
+  }
+
+  async saveFearDiary(id: string, draft: DiaryDraft) {
+    const response = await this.authorizedFetch(`/api/v1/fear-diary/${id}`, {
+      method: 'PUT', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async confirmChatDiary(sourceId: string, cards: DiaryCards) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/from-chat/' + encodeURIComponent(sourceId), {
+      method: 'PUT', body: JSON.stringify(cards),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async completeChatReflection(id: string, draft: DiaryDraft) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/reflection', {
+      method: 'PUT', body: JSON.stringify(draft),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseEntry(await responseJson(response));
+  }
+
+  async bookDiaryFollowUp(id: string, due: Date) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/follow-up', {
+      method: 'PUT', body: JSON.stringify({ due_at: due.toISOString() }),
+    });
+    if (!response.ok) throw await this.apiError(response);
+    return parseDiaryFollowUp(await responseJson(response));
+  }
+
+  async cancelDiaryFollowUp(id: string) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/follow-up', { method: 'DELETE' });
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async deleteFearDiary(id: string, includeCards = false) {
+    const query = includeCards ? '?include_cards=true' : '';
+    const response = await this.authorizedFetch(
+      `/api/v1/fear-diary/${encodeURIComponent(id)}${query}`, { method: 'DELETE' },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async correctCaseNode(id: string, original: string, text: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify({ original, text }) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async deleteCaseNode(id: string): Promise<void> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/case-graph/${encodeURIComponent(id)}`, { method: 'DELETE' },
+    );
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async getCaseGraph(): Promise<CaseGraph> {
+    const response = await this.authorizedFetch(
+      '/api/v1/health-profile/case-graph',
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseCaseGraph(await responseJson(response));
+  }
+
+  /** 他自己标过的「血糖多少 × 当时有没有感觉」，最近 30 天，只读。 */
+  async getDualRiskEntries(): Promise<DualRiskEntry[]> {
+    const response = await this.authorizedFetch(
+      '/api/v1/health-profile/dual-risk',
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseDualRiskEntries(await responseJson(response));
   }
 
   async recordPsychosocialAssessment(
@@ -1165,6 +1378,9 @@ export class ApiClient {
           gold_score: input.goldScore,
           instrument: input.instrument,
           assessed_at: input.assessedAt,
+          ...(input.who5Answers === undefined
+            ? {}
+            : { who5_answers: input.who5Answers }),
         }),
       },
     );
@@ -1199,6 +1415,17 @@ export class ApiClient {
     );
     if (!response.ok) throw await this.apiError(response);
     return parseBeliefEvents(await responseJson(response));
+  }
+
+  async correctFearBehaviorLog(
+    id: string, change: { text: string; kind: ActionKind; count: number },
+  ): Promise<FearBehaviorLog> {
+    const response = await this.authorizedFetch(
+      `/api/v1/health-profile/fear-behavior/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify(change) },
+    );
+    if (!response.ok) throw await this.apiError(response);
+    return parseFearBehaviorLogs([await responseJson(response)])[0];
   }
 
   async deleteFearBehaviorLog(id: string): Promise<void> {

@@ -1881,3 +1881,38 @@ async def test_ordinary_talk_is_not_mistaken_for_a_record_claim(
     assert not await chat._unconfirmed_record_claim(
         db_session, prepared_run, "好的，我记住了。下次想吃甜的就先跟你聊两句。"
     )
+
+
+async def test_stream_proposes_quotes_without_writing_psychological_records(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from antang_api.schemas.diary_cards import DiaryCards
+    from antang_api.tools.diary_cards import propose_diary_cards
+    from antang_api.models import GraphNode, FearBehaviorLog
+    from antang_api.models.psychosocial import FearDiaryEntry
+
+    user = await create_user(db_session, "private_proposal")
+    run = await prepare_chat_run(db_session, user.id, uuid4(), "昨晚担心出门会低，我没有去跑步。")
+    monkeypatch.setattr(chat, "prepare_chat_context", AsyncMock(return_value=prepared_context()))
+
+    class ProposingAgent(FakeAgent):
+        async def astream(self, *args, **kwargs):
+            runtime = SimpleNamespace(context=kwargs["context"])
+            call = cast(Any, propose_diary_cards).coroutine
+            assert not (await call(runtime, DiaryCards(feeling="猜的情绪")))["proposed"]
+            result = await call(runtime, DiaryCards(thought="担心出门会低"))
+            assert result == {"proposed": True, "saved": False}
+            async for event in super().astream(*args, **kwargs):
+                yield event
+
+    graph = ProposingAgent([message_event("谢谢你说给我听。"), values_event("谢谢你说给我听。")])
+    events = [event async for event in stream_chat_run(
+        session=db_session, model=cast("BaseChatModel", object()),
+        agent=cast("CoreAgentGraph", graph), tools=(),
+        companion_memory=cast(CompanionMemory, FakeCompanionMemory()),
+        user_id=user.id, prepared_run=run,
+    )]
+    proposal = cast("MessageCompletedEvent", events[-1]).diary_proposal
+    assert proposal and proposal.source_message_id == run.user_message_id
+    assert proposal.thought == "担心出门会低" and proposal.feeling is None
+    for table in (GraphNode, FearBehaviorLog, FearDiaryEntry):
+        assert await db_session.scalar(select(table).where(table.user_id == user.id)) is None

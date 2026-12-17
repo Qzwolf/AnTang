@@ -434,6 +434,16 @@ class PushDeliveryWorker:
             )
             if care_settings is None:
                 raise RuntimeError("用户缺少主动关怀设置")
+            if (delivery.provider_ticket_id is None
+                    and task.kind in (ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP, ProactiveCareTaskKind.BEHAVIOR_SIGNAL)
+                    and not care_settings.psychological_signals_enabled):
+                _end_delivery(delivery, status=PushDeliveryStatus.FAILED, error_code="signals_disabled")
+                await session.commit()
+                return True
+            if delivery.provider_ticket_id is None and care_settings.blocks_psychological_contact(task):
+                _end_delivery(delivery, status=PushDeliveryStatus.FAILED, error_code="psychological_pause")
+                await session.commit()
+                return True
 
             user = await session.get(User, message.user_id)
             display_name = ""

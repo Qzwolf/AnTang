@@ -545,6 +545,7 @@ class PsychosocialAssessmentRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     answers: list[InstrumentAnswerRequest] | None = None
+    who5_answers: list[InstrumentAnswerRequest] | None = None
     fear_behavior_percent: Annotated[int, Field(ge=0, le=100)] | None = None
     fear_worry_percent: Annotated[int, Field(ge=0, le=100)] | None = None
     gold_score: Annotated[int | None, Field(ge=1, le=7)] = None
@@ -562,7 +563,11 @@ class PsychosocialAssessmentRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_a_score(self) -> "PsychosocialAssessmentRequest":
-        """逐题答案与两个百分比至少要有一份，否则这次提交没有意义。"""
+        """逐题答案与两个百分比至少要有一份，否则这次提交没有意义。
+
+        WHO-5（`who5_answers`）是搭在同一次评估里的附加块：它量的是最近两周的
+        整体状态，不能替代低血糖恐惧那两个分量表，所以不单独满足这条校验。
+        """
 
         if self.answers is None and (
             self.fear_behavior_percent is None or self.fear_worry_percent is None
@@ -638,6 +643,9 @@ class ClinicianPsychosocialResponse(BaseModel):
         "unknown_awareness",
     ]
     weekly_contact_limit: int
+    # WHO-5 换算成 0–100（原始分 0–25 × 4）。它量的是最近两周的整体状态，
+    # 与低血糖恐惧并列展示，不参与象限判定。
+    who5_percent: int | None = None
 
 
 class BeliefNodeResponse(BaseModel):
@@ -722,3 +730,49 @@ class FearSummaryResponse(BaseModel):
         "unknown",
     ]
     discrepancy_note: str
+
+
+class CaseGraphNodeResponse(BaseModel):
+    """一个念头或一段情绪。患者在自己的心理页里能看，改了要他自己说。"""
+
+    id: UUID
+    layer: Literal["cognitive", "affective"]
+    kind: str
+    kind_label: str
+    text: str
+    intensity: int | None
+
+
+class CaseGraphEdgeResponse(BaseModel):
+    """两条节点之间他亲口说过的因果。"""
+
+    from_node_id: UUID
+    to_node_id: UUID
+    relation: str
+    relation_label: str
+    note: str | None
+
+
+class CaseGraphResponse(BaseModel):
+    nodes: list[CaseGraphNodeResponse]
+    edges: list[CaseGraphEdgeResponse]
+
+
+class DualRiskEntryResponse(BaseModel):
+    """一次「当时血糖多少」与「当时他说有没有感觉」的对照。
+
+    只读。标签由服务端算好（`label`），句子也给一份（`label_text`），手机上不需要
+    再拼中文，免得两个端各说一套。
+    """
+
+    id: UUID
+    measured_at: datetime
+    value_mg_dl: int | None
+    physiological_risk: Literal["none", "moderate", "high"]
+    felt_risk: Literal["none", "some", "strong"]
+    label: Literal["both", "silent", "felt_only", "neither"]
+    label_text: str
+
+
+class DualRiskListResponse(BaseModel):
+    entries: list[DualRiskEntryResponse]
