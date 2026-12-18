@@ -1,4 +1,4 @@
-import { glucoseValue, lineChart, stepsChart, eventChart } from './chart.mjs?v=20261119-pump-rate-style';
+import { glucoseValue, lineChart, stepsChart, studyEventChart } from './chart.mjs?v=202612-coordinate-guides';
 
 const $ = id => document.getElementById(id);
 const state = { access: null, refresh: null, user: null, unlock: null, expiry: null, configured: false, scope: 'granted', patients: [], next: null, selected: null, overview: null, epoch: 0, request: null };
@@ -52,6 +52,7 @@ function clearDetail(keepNavigation = false) {
     show('feature-empty');
   }
   $('glucose-chart').replaceChildren(); $('wearable-sources').replaceChildren();
+  $('study-chart').replaceChildren(); $('study-events').replaceChildren(); text('study-count', '');
   $('glucose-records').replaceChildren(); $('profile-fields').replaceChildren(); $('health-facts').replaceChildren();
 }
 
@@ -187,7 +188,7 @@ function renderOverview() {
   text('glucose-count', summary.count.toLocaleString()); text('glucose-average', value(summary.average_mg_dl));
   text('glucose-range', `${value(summary.minimum_mg_dl)} / ${value(summary.maximum_mg_dl)}`);
   text('glucose-latest', value(points.at(-1)?.value_mg_dl)); text('glucose-latest-time', points.length ? dateTime(points.at(-1).measured_at) : '所选时间范围内尚无记录');
-  lineChart($('glucose-chart'), points.map(point => ({ time: point.measured_at, value: glucoseValue(point.value_mg_dl, unit), source: point.source, reading: point, label: `${demo ? "模拟演示" : sourceNames[point.source] || point.source} · ${contextNames[point.context] || point.context}` })), { start: data.period_start, end: data.period_end, unit: label, simulated: demo, onActivate: point => showGlucoseRecord(point.reading), gapHours: data.study?.dataset === 'OhioT1DM' ? 0.25 : 6, reference: $('show-reference').checked ? [glucoseValue(70, unit), glucoseValue(180, unit)] : null });
+  lineChart($('glucose-chart'), points.map(point => ({ time: point.measured_at, value: glucoseValue(point.value_mg_dl, unit), source: point.source, reading: point, label: `${demo ? "模拟演示" : sourceNames[point.source] || point.source} · ${contextNames[point.context] || point.context}` })), { start: data.period_start, end: data.period_end, unit: label, simulated: demo, onShowDetails: point => showGlucoseRecord(point.reading), gapHours: data.study?.dataset === 'OhioT1DM' ? 0.25 : 6, reference: $('show-reference').checked ? [glucoseValue(70, unit), glucoseValue(180, unit)] : null });
   text('glucose-note', data.glucose.truncated ? `该范围共 ${summary.count} 条记录，曲线展示最新 ${points.length} 条；请缩短范围查看更早细节。上方统计按全部记录计算。` : `共 ${summary.count} 条有效血糖记录，已撤回记录不参与曲线与统计。时间按当前浏览器时区显示。`);
   text('sampling-note', data.study?.dataset === 'OhioT1DM' ? 'CGM 原始采样约每 5 分钟一次；超过 15 分钟的缺口断开，不插值。数据集日期已脱敏平移，可能晚于当前日期，不代表实时测量。' : '仅连接同来源、间隔不超过 6 小时的相邻记录；离散测量不能代表连续血糖。');
   renderStudy(data);
@@ -285,7 +286,7 @@ async function loadGlucoseContext(point) {
       const times = glucoseRecordTime.format(new Date(event.measured_at)) +
         (event.ended_at ? ' 至 ' + glucoseRecordTime.format(new Date(event.ended_at)) : '');
       const item = element('li');
-      item.append(element('strong', '', `${label} · ${event.value} ${event.unit}${suffix}`), element('span', '', times));
+      item.append(element('strong', '', `${label} · ${event.value} ${studyUnit(event.unit)}${suffix}`), element('span', '', times));
       list.append(item);
     }
     text('glucose-context-status', '');
@@ -455,34 +456,67 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 
 const studyKinds = {
   bolus: '追加胰岛素',
-  basal: '基础输注',
-  temp_basal: '临时基础输注',
+  basal: '常规基础速率设置',
+  temp_basal: '临时基础速率设置',
   meal: '饮食碳水',
   finger_stick: '指尖血糖',
 };
+
+const studyClock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+
+function studyUnit(unit) {
+  return { U: '胰岛素单位', 'U/h': '胰岛素单位/小时', g: '克碳水' }[unit] || unit;
+}
+
+function studyEndLabel(event, dataset) {
+  if (event.kind === 'basal' && dataset === 'OhioT1DM') return '推算至';
+  return ['basal', 'temp_basal'].includes(event.kind) ? '设置至' : '记录至';
+}
 
 function renderStudyRecords(study) {
   const kind = $('study-filter').value;
   const events = kind ? study.events.filter(event => event.kind === kind) : study.events;
   const count = `显示 ${events.length} 条`;
-  const limit = study.events_truncated ? `。所选时段共 ${study.event_count} 条，当前筛选基于最新 ${study.events.length} 条，可缩短时间范围查看更早记录。` : '';
+  const limit = study.events_truncated ? `。所选时段共有 ${study.event_count} 条，本页取最新 ${study.events.length} 条，缩短时间范围可查看更早记录。` : '';
   text('study-count', count + limit);
-  const rows = [...events].reverse().map(event => {
-    const row = element('tr');
-    for (const value of [
-      dateTime(event.measured_at), dateTime(event.ended_at),
-      studyKinds[event.kind] || event.kind, `${event.value} ${event.unit}`,
-    ]) row.append(element('td', '', value));
-    return row;
-  });
-  if (!rows.length) {
-    const row = element('tr');
-    const cell = element('td', '', '当前时段暂无此类记录');
-    cell.colSpan = 4;
-    row.append(cell);
-    rows.push(row);
+  const container = $('study-events');
+  if (!events.length) {
+    container.replaceChildren(element('p', 'list-message', '当前时段暂无此类记录'));
+    return;
   }
-  $('study-events').replaceChildren(...rows);
+  const days = new Map();
+  for (const event of events) {
+    const date = localDate(new Date(event.measured_at));
+    if (!days.has(date)) days.set(date, []);
+    days.get(date).push(event);
+  }
+  container.replaceChildren(...Array.from(days, ([date, records]) => {
+    const day = element('section', 'study-day');
+    const heading = element('h3', '', date);
+    heading.id = `study-day-${date}`;
+    day.setAttribute('aria-labelledby', heading.id);
+    const cards = element('ul', 'study-cards');
+    records.forEach(event => cards.append(studyEventCard(event, date, study.dataset)));
+    day.append(heading, cards);
+    return day;
+  }).reverse());
+}
+
+function studyEventCard(event, date, dataset) {
+  const card = element('li', 'study-event-card');
+  card.dataset.kind = event.kind;
+  const time = element('time', '', studyClock.format(new Date(event.measured_at)));
+  time.dateTime = event.measured_at;
+  const label = element('span', 'study-event-label', studyKinds[event.kind] || event.kind);
+  const amount = element('strong', 'study-event-amount', event.value);
+  amount.append(element('span', '', ` ${studyUnit(event.unit)}`));
+  card.append(time, label, amount);
+  if (event.ended_at && Date.parse(event.ended_at) > Date.parse(event.measured_at)) {
+    const end = new Date(event.ended_at);
+    const endText = date === localDate(end) ? studyClock.format(end) : dateTime(event.ended_at);
+    card.append(element('span', 'study-event-end', `${studyEndLabel(event, dataset)} ${endText}`));
+  }
+  return card;
 }
 
 $('study-filter').addEventListener('change', () => {
@@ -499,8 +533,13 @@ function renderStudy(data) {
     $('report-metrics').replaceChildren(...Object.entries(report.metrics).map(([key,value]) => element('p','',`${labels[key]}：${value}`)),element('p','caption',`来源：${report.file}，${report.pages} 页。报告范围 ${report.start} 至 ${report.end}。未从 AGP 图或每日曲线反推采样；原报告参考区间可能因人群而异。`));
     return;
   }
+  studyEventChart($('study-chart'), study.events, data.period_start, data.period_end, event => {
+    const start = glucoseRecordTime.format(new Date(event.measured_at));
+    const end = Date.parse(event.ended_at) > Date.parse(event.measured_at)
+      ? ` · ${studyEndLabel(event, study.dataset)} ${glucoseRecordTime.format(new Date(event.ended_at))}` : '';
+    return `${studyKinds[event.kind]} · ${event.value} ${studyUnit(event.unit)} · ${start}${end}`;
+  });
   renderStudyRecords(study);
-  eventChart($('study-chart'), study.events, data.period_start, data.period_end);
 }
 
 async function loadExamples() {

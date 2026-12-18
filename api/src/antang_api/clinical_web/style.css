@@ -147,19 +147,72 @@ th, td { font-size: 16px !important; }
   .patient-heading > div { flex-basis: 100%; }
 }
 
-.study-table-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 20px; }
-.study-table-head h3 { margin: 0; font-size: 21px; }
-.study-table-head label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 16px; }
-.study-table-head select { font-size: 16px; padding: 8px 12px; }
-#study-events td:last-child { font-weight: 700; white-space: nowrap; }
-.study-timeline { margin-bottom: 22px; }
-.study-timeline h3 { margin: 0; font-size: 21px; }
-.study-event { cursor: pointer; }
-.study-event:focus-visible, .study-event[aria-pressed="true"] { outline: none; stroke: #173c30; stroke-width: 3; }
-.chart .study-lane-bolus { fill: #92509d; }
-.chart .study-lane-basal { fill: #22758f; }
-.chart .study-lane-temp_basal { fill: #a46417; }
-.chart .study-lane-meal { fill: #258267; }
+.chart-point-detail {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+.chart-point-detail button { flex: none; }
+.study-chart-section { margin-top: 16px; }
+.study-chart-section h3 { font-size: 20px; margin: 0; }
+.study-chart-units, .study-chart-note { color: var(--muted); margin: 8px 0; }
+.study-chart-plot { overflow-x: auto; }
+.study-chart-plot svg { min-width: 580px; }
+.study-chart-bolus { --plot-color: #743681; }
+.study-chart-meal { --plot-color: #166750; }
+.study-chart-basal { --plot-color: #216587; }
+.study-chart-temp_basal { --plot-color: #8c4e0b; }
+.study-chart-plot svg text[class] { fill: var(--plot-color); font-weight: 650; }
+.study-chart-marker { fill: var(--plot-color); stroke: #fff; stroke-width: 1.4; cursor: pointer; }
+.study-chart-marker:focus-visible, .study-chart-marker[aria-pressed="true"] { outline: none; stroke: #142d27; stroke-width: 3; }
+.study-rate-line { fill: none; stroke: var(--plot-color); stroke-width: 2.4; }
+.study-rate-line.study-chart-temp_basal { stroke-dasharray: 6 3; }
+.coordinate-guides { pointer-events: none; }
+.coordinate-guide { stroke: #17664f; stroke-width: 1.5; stroke-dasharray: 5 4; }
+.chart .coordinate-label { fill: #135640; font-weight: 750; paint-order: stroke; stroke: #fff; stroke-width: 6px; stroke-linejoin: round; }
+
+.study-events-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  margin: 16px 0 22px;
+}
+.study-events-head label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 650; }
+.study-events-head select { padding: 8px 12px; }
+#study-count { margin: 0; color: var(--muted); }
+.study-day + .study-day { margin-top: 24px; }
+.study-day h3 { margin: 0 0 12px; font-size: 20px; font-variant-numeric: tabular-nums; }
+.study-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 196px), 1fr));
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.study-event-card {
+  --event-color: #376553;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--event-color);
+  border-radius: 6px;
+  background: #f7faf8;
+}
+.study-event-card[data-kind="bolus"] { --event-color: #743681; }
+.study-event-card[data-kind="meal"] { --event-color: #166750; }
+.study-event-card[data-kind="basal"] { --event-color: #216587; }
+.study-event-card[data-kind="temp_basal"] { --event-color: #8c4e0b; }
+.study-event-card time { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.study-event-label { color: var(--event-color); font-weight: 650; }
+.study-event-amount { font-size: 26px; line-height: 1.25; font-variant-numeric: tabular-nums; }
+.study-event-amount span { font-size: 16px; }
+.study-event-end { color: var(--muted); font-size: 16px; }
 
 html:has(#glucose-record-dialog[open]),
 body:has(#glucose-record-dialog[open]) {
@@ -233,11 +286,4 @@ body:has(#glucose-record-dialog[open]) {
   color: #fff;
   box-shadow: 0 2px 4px #173c3033;
 }
-.study-event-basal {
-  fill: #dcebf1;
-  stroke: #22758f;
-  stroke-width: 2;
-  stroke-dasharray: 5 3;
-}
-
 #glucose-context-status:empty { display: none; }

@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>安糖心语 · 医护工作台</title>
-  <link rel="stylesheet" href="/clinician/assets/style.css?v=20261119-simulated-patient">
-  <script type="module" src="/clinician/assets/app.mjs?v=20261119-existing-demo"></script>
+  <link rel="stylesheet" href="/clinician/assets/style.css?v=202612-coordinate-guides">
+  <script type="module" src="/clinician/assets/app.mjs?v=202612-coordinate-guides"></script>
 </head>
 <body>
   <div id="login-view" class="login-shell">
@@ -31,30 +31,25 @@
             <article id="glucose-visualization" class="card glucose-card"><div class="card-head"><div><span class="eyebrow">GLUCOSE · 血糖记录</span><h2>血糖变化</h2></div><div class="chart-options"><label class="check"><input type="checkbox" id="show-reference" checked>参考区间</label><select id="glucose-unit" aria-label="血糖单位"><option value="mmol">mmol/L</option><option value="mg">mg/dL</option></select></div></div><div class="chart-legend"><span><i class="legend-dot"></i><span id="record-legend">已保存记录</span></span><span><i class="legend-range"></i>参考区间 3.9–10.0 mmol/L</span></div><div id="glucose-chart" class="chart" aria-label="血糖变化曲线"></div><p id="glucose-note" class="caption"></p><p id="sampling-note" class="caption">仅连接同来源、间隔不超过 6 小时的相邻记录，空白不代表血糖平稳。离散记录不计算 TIR 或连续低血糖事件；参考线不替代患者个体化目标。</p></article>
             <article id="glucose-records-section" class="card table-card"><div class="card-head"><h2>血糖记录明细</h2><span id="records-caption" class="muted"></span></div><div class="table-scroll"><table><thead><tr><th>测量时间</th><th id="value-heading">血糖 · mmol/L</th><th>场景</th><th>来源</th><th>备注</th></tr></thead><tbody id="glucose-records"></tbody></table></div><button id="more-glucose-records" class="secondary" type="button" hidden>加载更早记录</button><p id="glucose-records-status" class="caption" role="status"></p></article>
             <article id="study-card" class="card" hidden><div class="card-head"><h2 id="study-title">胰岛素与饮食记录</h2></div><div id="report-metrics"></div><div id="study-events-area">
-              <section class="study-timeline" aria-labelledby="study-timeline-title">
-                <h3 id="study-timeline-title">胰岛素与饮食时间轴</h3>
-                <p class="caption">蓝色虚线长条表示泵的常规基础速率设置。它可能横跨全天，结束时间由下一条设置或数据结束时间推算，不能据此确认泵全程实际输注。</p>
-                <p class="caption">橙色条是覆盖常规设置的临时速率，紫色是追加剂量，绿色是饮食碳水。点选标记可查看时间和数值。</p>
-                <div id="study-chart" class="chart" aria-label="胰岛素与饮食时间轴"></div>
+              <section class="study-chart-section" aria-labelledby="study-chart-title">
+                <h3 id="study-chart-title">泵速率、追加胰岛素与进餐</h3>
+                <p class="study-chart-units"><strong>U</strong> = 胰岛素单位　<strong>U/h</strong> = 胰岛素单位/小时　<strong>g</strong> = 碳水化合物克数</p>
+                <div id="study-chart" class="chart"></div>
               </section>
-              <div class="study-table-head">
-                <h3>记录明细</h3>
+              <div class="study-events-head">
                 <label for="study-filter">记录类型
                   <select id="study-filter">
                     <option value="">全部记录</option>
                     <option value="bolus">追加胰岛素</option>
-                    <option value="basal">基础输注</option>
-                    <option value="temp_basal">临时基础输注</option>
+                    <option value="basal">常规基础速率设置</option>
+                    <option value="temp_basal">临时基础速率设置</option>
                     <option value="meal">饮食碳水</option>
                     <option value="finger_stick">指尖血糖</option>
                   </select>
                 </label>
+                <p id="study-count" role="status"></p>
               </div>
-              <p id="study-count" class="caption" role="status"></p>
-              <div class="table-wrap"><table>
-                <thead><tr><th>记录时间</th><th>结束时间</th><th>记录类型</th><th>数值与单位</th></tr></thead>
-                <tbody id="study-events"></tbody>
-              </table></div>
+              <div id="study-events"></div>
 
             </div></article><div id="wearable-heading" class="section-title"><div><span class="eyebrow">日常健康</span><h2>手环与日常状态</h2></div><p class="muted">与血糖使用同一时间范围 · 按记录结束时间筛选</p></div><div id="wearable-sources"></div>
             <details id="profile-section" class="clinical-secondary"><summary>健康档案与数据来源</summary><div class="bottom-grid"><article class="card"><div class="card-head"><h2>当前健康档案</h2><span class="tag subtle">当前状态</span></div><dl id="profile-fields" class="profile-fields"></dl><div id="health-facts" class="health-facts"></div></article><article class="card"><div class="card-head"><h2>数据接入情况</h2></div><div id="data-status" class="data-status"></div><p id="data-source-note" class="caption">当前血糖曲线显示已保存的手工及报告记录，血糖设备自动同步尚未接入。</p></article></div>

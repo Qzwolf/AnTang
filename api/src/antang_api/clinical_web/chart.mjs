@@ -36,7 +36,21 @@ function empty(container, text) {
   container.replaceChildren(node);
 }
 
-export function lineChart(container, records, { start, end, unit = '', reference = null, compact = false, gapHours = 6, simulated = false, fullStart = start, fullEnd = end, onActivate }) {
+function showCoordinates(group, { px, py, left, bottom, right, time, value, onValueAxis = true }) {
+  const tick = new Date(time).toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    second: new Date(time).getSeconds() ? '2-digit' : undefined, hourCycle: 'h23',
+  });
+  const anchor = px < left + 75 ? 'start' : px > right - 75 ? 'end' : 'middle';
+  group.replaceChildren(
+    svgNode('line', { class: 'coordinate-guide', x1: px, x2: px, y1: py, y2: bottom }),
+    svgNode('line', { class: 'coordinate-guide', x1: left, x2: px, y1: py, y2: py }),
+    svgNode('text', { class: 'coordinate-label', x: px, y: bottom + 26, 'text-anchor': anchor }, tick),
+    svgNode('text', { class: 'coordinate-label', x: onValueAxis ? left - 8 : px, y: onValueAxis ? py + 5 : py - 12, 'text-anchor': onValueAxis ? 'end' : anchor }, value),
+  );
+}
+
+export function lineChart(container, records, { start, end, unit = '', reference = null, compact = false, gapHours = 6, simulated = false, fullStart = start, fullEnd = end, onShowDetails }) {
   const requestedStart = new Date(start).getTime();
   const requestedEnd = new Date(end).getTime();
   const visibleRecords = records.filter(record => {
@@ -48,7 +62,7 @@ export function lineChart(container, records, { start, end, unit = '', reference
   const begin = requestedStart;
   const finish = requestedEnd;
   const width = 1000, height = compact ? 190 : 300;
-  const left = 46, right = 18, top = 18, bottom = height - 36;
+  const left = 64, right = 18, top = 18, bottom = height - 36;
   const values = [...points.map(point => point.value), ...(reference ?? [])];
   const low = Math.max(0, Math.floor(Math.min(...values) * .8));
   const high = Math.max(low + 1, Math.ceil(Math.max(...values) * 1.16));
@@ -71,19 +85,35 @@ export function lineChart(container, records, { start, end, unit = '', reference
     if (segment.length > 1) svg.append(svgNode('path', { class: 'line', d: segment.map((point, i) => `${i ? 'L' : 'M'} ${x(point.time).toFixed(2)} ${y(point.value).toFixed(2)}`).join(' ') }));
   }
   const detail = document.createElement('div');
-  detail.className = 'chart-point-detail'; detail.setAttribute('role', 'status'); detail.setAttribute('aria-live', 'polite');
-  detail.textContent = '点击采样点查看测量时间与具体数值，可放大附近时段。';
+  detail.className = 'chart-point-detail';
+  const summary = document.createElement('span');
+  summary.setAttribute('role', 'status');
+  summary.textContent = '点击采样点查看测量时间与数值。';
+  detail.append(summary);
   const controls = document.createElement('div'); controls.className = 'chart-point-controls';
   const zoom = document.createElement('button'); zoom.type = 'button'; zoom.className = 'secondary'; zoom.textContent = '放大附近2小时'; zoom.disabled = true;
   const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'secondary'; reset.textContent = '恢复完整范围'; reset.disabled = begin === new Date(fullStart).getTime() && finish === new Date(fullEnd).getTime();
   let selected = null, selectedCircle = null;
-  const redraw = (nextStart, nextEnd) => lineChart(container, records, { start: nextStart, end: nextEnd, unit, reference, compact, gapHours, simulated, fullStart, fullEnd, onActivate });
+  let showDetails;
+  if (onShowDetails) {
+    showDetails = document.createElement('button');
+    showDetails.type = 'button';
+    showDetails.className = 'secondary';
+    showDetails.textContent = '显示具体';
+    showDetails.hidden = true;
+    showDetails.setAttribute('aria-haspopup', 'dialog');
+    showDetails.addEventListener('click', () => onShowDetails(selected));
+    detail.append(showDetails);
+  }
+  const redraw = (nextStart, nextEnd) => lineChart(container, records, { start: nextStart, end: nextEnd, unit, reference, compact, gapHours, simulated, fullStart, fullEnd, onShowDetails });
   zoom.addEventListener('click', () => {
     if (!selected) return;
     redraw(new Date(Math.max(new Date(fullStart).getTime(), selected.time - 3600000)).toISOString(), new Date(Math.min(new Date(fullEnd).getTime(), selected.time + 3600000)).toISOString());
   });
   reset.addEventListener('click', () => redraw(fullStart, fullEnd));
   controls.append(zoom, reset);
+  const guides = svgNode('g', { class: 'coordinate-guides', 'aria-hidden': 'true' });
+  svg.append(guides);
   for (const point of points) {
     const circle = svgNode('circle', { class: 'point', cx: x(point.time), cy: y(point.value), r: compact ? 2 : 3, tabindex: '0' });
     const description = `${new Date(point.time).toLocaleString('zh-CN', {hour12:false})}，${point.value.toFixed(unit === 'mg/dL' ? 0 : 2)} ${unit}${point.label ? '，' + point.label : ''}`;
@@ -92,8 +122,9 @@ export function lineChart(container, records, { start, end, unit = '', reference
       if (selectedCircle) { selectedCircle.setAttribute('r', compact ? '2' : '3'); selectedCircle.setAttribute('aria-pressed','false'); }
       selected = point; selectedCircle = circle;
       circle.setAttribute('r','7'); circle.setAttribute('aria-pressed','true');
-      detail.textContent = description; zoom.disabled = false;
-      onActivate?.(point);
+      showCoordinates(guides, { px: x(point.time), py: y(point.value), left, bottom, right: width - right, time: point.time, value: point.value.toFixed(unit === 'mg/dL' ? 0 : 2) });
+      summary.textContent = description; zoom.disabled = false;
+      if (showDetails) showDetails.hidden = false;
     };
     circle.addEventListener('click',selectPoint);
     circle.addEventListener('keydown',event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();selectPoint();}});
@@ -121,74 +152,106 @@ export function stepsChart(container, days, start, end) {
   container.replaceChildren(svg);
 }
 
-export function eventChart(container, events, start, end) {
-  const begin = new Date(start).getTime();
-  const finish = new Date(end).getTime();
-  const lanes = [
-    {kind: 'bolus', label: '追加胰岛素', unit: 'U', color: '#92509d'},
-    {kind: 'basal', label: '泵基础速率设置（推算时段）', unit: 'U/h', color: '#22758f'},
-    {kind: 'temp_basal', label: '临时基础输注', unit: 'U/h', color: '#a46417'},
-    {kind: 'meal', label: '饮食碳水', unit: 'g', color: '#258267'},
-  ];
-  if (!events.some(event => lanes.some(lane => lane.kind === event.kind))) {
-    empty(container, '当前时段暂无胰岛素或饮食记录');
+export function studyEventChart(container, events, start, end, describe) {
+  const begin = Date.parse(start), finish = Date.parse(end);
+  const visible = events.map(event => ({
+    event, time: Date.parse(event.measured_at), end: Date.parse(event.ended_at),
+  })).filter(record => record.time < finish && (record.time >= begin || record.end > begin));
+  const rateKinds = ['basal', 'temp_basal'];
+  const rates = visible.filter(record => rateKinds.includes(record.event.kind));
+  const pointLanes = new Map([['bolus', 27], ['meal', 66]]);
+  const points = visible.filter(record => record.time >= begin && pointLanes.has(record.event.kind));
+  if (!rates.length && !points.length) {
+    empty(container, '当前时段暂无泵速率、追加胰岛素或进餐记录。');
     return;
   }
 
-  const x = time => 46 + (time - begin) / (finish - begin) * 936;
-  const timeLabel = time => new Date(time).toLocaleString('zh-CN', {hour12: false});
-  const svg = svgNode('svg', {viewBox: '0 0 1000 250', role: 'group', 'aria-label': '胰岛素与饮食时间轴'});
+  const left = 154, right = 780, top = 122, bottom = 269;
+  const x = time => left + (time - begin) / (finish - begin) * (right - left);
+  const high = Math.max(1, Math.ceil(Math.max(...rates.map(record => record.event.value)) * 2) / 2);
+  const y = rate => bottom - rate / high * (bottom - top);
+  const svg = svgNode('svg', { viewBox: '0 0 800 306', role: 'group', 'aria-label': '泵基础速率及追加胰岛素、进餐事件' });
+  const plot = document.createElement('div');
+  plot.className = 'study-chart-plot';
+  plot.append(svg);
   const detail = document.createElement('p');
   detail.className = 'chart-point-detail';
   detail.setAttribute('role', 'status');
-  detail.textContent = '点选圆点或横条，查看对应记录的时间和数值。';
-  let selected = null;
+  detail.textContent = '点选标记，查看时间和数值。';
+  const note = document.createElement('p');
+  note.className = 'study-chart-note';
+  const hasTemporary = rates.some(record => record.event.kind === 'temp_basal');
+  note.textContent = rates.length
+    ? `实线为常规基础速率，虚线为临时基础速率。曲线显示泵速率设置。${hasTemporary ? '临时设置在记录时段内覆盖常规设置。' : '当前显示的记录中无临时基础速率。'}`
+    : '当前显示的记录中无基础速率或临时基础速率。';
 
-  lanes.forEach(({kind, label, unit, color}, index) => {
-    const y = 48 + index * 48;
-    svg.append(svgNode('text', {x: 46, y: y - 17, class: `study-lane-${kind}`}, `${label} · ${unit}`));
-    svg.append(svgNode('line', {x1: 46, x2: 982, y1: y, y2: y, class: 'grid'}));
-    for (const event of events.filter(record => record.kind === kind)) {
-      const startTime = new Date(event.measured_at).getTime();
-      const endTime = event.ended_at ? new Date(event.ended_at).getTime() : startTime;
-      const left = x(Math.max(begin, startTime));
-      const right = x(Math.min(finish, endTime));
-      const marker = right > left
-        ? svgNode('rect', {x: left, y: y - 5, width: right - left, height: 10, fill: color, rx: 2})
-        : svgNode('circle', {cx: left, cy: y, r: 5, fill: color});
-      const when = timeLabel(startTime) + (event.ended_at ? ' 至 ' + timeLabel(endTime) : '');
-      const description = `${label} · ${event.value} ${event.unit} · ${when}`;
-      marker.setAttribute('class', kind === 'basal' && right > left
-        ? 'study-event study-event-basal' : 'study-event');
-      marker.setAttribute('role', 'button');
-      marker.setAttribute('tabindex', '0');
-      marker.setAttribute('aria-label', description);
-      marker.setAttribute('aria-pressed', 'false');
-      marker.append(svgNode('title', {}, description));
-      const activate = () => {
-        selected?.setAttribute('aria-pressed', 'false');
-        marker.setAttribute('aria-pressed', 'true');
-        selected = marker;
-        detail.textContent = description;
-      };
-      marker.addEventListener('click', activate);
-      marker.addEventListener('keydown', event => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          activate();
-        }
-      });
-      svg.append(marker);
-    }
-  });
-  for (let index = 0; index <= 5; index++) {
-    const time = begin + (finish - begin) * index / 5;
-    const date = new Date(time);
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    svg.append(svgNode('text', {x: x(time), y: 245,
-      'text-anchor': index === 0 ? 'start' : index === 5 ? 'end' : 'middle'},
-      `${date.getMonth() + 1}/${date.getDate()} ${hours}:${minutes}`));
+  for (const [kind, lane] of pointLanes) {
+    svg.append(svgNode('line', { class: 'grid', x1: left, x2: right, y1: lane, y2: lane }));
+    svg.append(svgNode('text', { x: 10, y: lane + 5, class: `study-chart-${kind}` },
+      kind === 'bolus' ? '追加胰岛素（U）' : '进餐碳水（g）'));
   }
-  container.replaceChildren(svg, detail);
+  svg.append(svgNode('text', { x: 10, y: 104 }, '泵基础速率（U/h）'));
+  for (let i = 0; i <= 4; i++) {
+    const value = high * i / 4;
+    svg.append(svgNode('line', { class: 'grid', x1: left, x2: right, y1: y(value), y2: y(value) }));
+    svg.append(svgNode('text', { x: left - 12, y: y(value) + 5, 'text-anchor': 'end' }, Number(value.toFixed(3))));
+  }
+  const tick = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  for (let i = 0; i <= 5; i++) {
+    const time = begin + (finish - begin) * i / 5;
+    svg.append(svgNode('text', { x: x(time), y: 295, 'text-anchor': i === 0 ? 'start' : i === 5 ? 'end' : 'middle' }, tick.format(time)));
+  }
+
+  let selected;
+  const guides = svgNode('g', { class: 'coordinate-guides', 'aria-hidden': 'true' });
+  function marker(record, cy) {
+    const description = describe(record.event);
+    const circle = svgNode('circle', {
+      class: `study-chart-marker study-chart-${record.event.kind}`,
+      cx: x(Math.max(begin, record.time)), cy, r: 6,
+      role: 'button', tabindex: 0, 'aria-label': description, 'aria-pressed': false,
+    });
+    const activate = () => {
+      selected?.setAttribute('aria-pressed', 'false');
+      selected = circle;
+      circle.setAttribute('aria-pressed', 'true');
+      detail.textContent = description;
+      const hasRateAxis = rateKinds.includes(record.event.kind);
+      showCoordinates(guides, {
+        px: x(Math.max(begin, record.time)), py: cy, left, bottom, right,
+        time: Math.max(begin, record.time),
+        value: hasRateAxis ? record.event.value : `${record.event.value} ${record.event.unit}`,
+        onValueAxis: hasRateAxis,
+      });
+    };
+    circle.addEventListener('click', activate);
+    circle.addEventListener('keydown', key => {
+      if (key.key === 'Enter' || key.key === ' ') {
+        key.preventDefault();
+        activate();
+      }
+    });
+    circle.append(svgNode('title', {}, description));
+    return circle;
+  }
+
+  const rateMarkers = [];
+  for (const kind of rateKinds) {
+    let previous;
+    const path = [];
+    for (const record of rates.filter(record => record.event.kind === kind).sort((a, b) => a.time - b.time)) {
+      const from = Math.max(begin, record.time), to = Math.min(finish, record.end);
+      const height = y(record.event.value);
+      if (to > from) {
+        if (previous === from) path.push(`V ${height}`);
+        else path.push(`M ${x(from)} ${height}`);
+        path.push(`H ${x(to)}`);
+      }
+      previous = to > from ? to : undefined;
+      rateMarkers.push(marker(record, height));
+    }
+    if (path.length) svg.append(svgNode('path', { class: `study-rate-line study-chart-${kind}`, d: path.join(' ') }));
+  }
+  svg.append(guides, ...rateMarkers, ...points.map(record => marker(record, pointLanes.get(record.event.kind))));
+  container.replaceChildren(plot, note, detail);
 }
