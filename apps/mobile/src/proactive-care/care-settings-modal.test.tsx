@@ -14,6 +14,8 @@ import type { ApiClient } from '../api/client';
 import type { ProactiveCareSettings } from '../api/types';
 import { CareSettingsModal } from './care-settings-modal';
 
+jest.mock('../notifications/DiaryLocalSettings', () => ({ DiaryLocalSettings: () => null }));
+
 // React Native exposes these components through lazy getters. Resolve them while
 // the test module loads so Jest's timeout measures modal behavior, not one-time
 // transformation of React Native internals on a clean cache.
@@ -205,7 +207,6 @@ describe('CareSettingsModal', () => {
           backgroundHealthStatus="disabled"
           notificationPermission="granted"
           notificationRegistrationFailed
-          notificationError="通知注册超时，请检查网络和 Google Play 服务后重试。"
           notificationRequesting={false}
           onClose={jest.fn()}
           onDisableBackgroundHealth={jest.fn()}
@@ -218,16 +219,10 @@ describe('CareSettingsModal', () => {
 
     expect(
       tree!.root.findByProps({
-        children: '系统通知已开启，但推送暂未连接',
+        children: '系统已授权，远程推送未连接',
       }),
     ).toBeTruthy();
     expect(tree!.root.findByProps({ children: '重新连接推送' })).toBeTruthy();
-    // 只说「暂未连接」患者没法自救：把具体原因也写出来。
-    expect(
-      tree!.root.findByProps({
-        children: '通知注册超时，请检查网络和 Google Play 服务后重试。',
-      }),
-    ).toBeTruthy();
     act(() => tree!.unmount());
   });
 

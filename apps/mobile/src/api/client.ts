@@ -3,7 +3,7 @@ import { File } from "expo-file-system";
 import * as LegacyFileSystem from "expo-file-system/legacy";
 
 import type { TokenStore } from "../auth/token-store";
-import { parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type ActionKind, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
+import { parseVisits, parseEntries, parseEntry, parseReview, parseDiaryFollowUp, type ActionKind, type DiaryCards, type DiaryDraft, type ReviewInput } from "./fear-diary";
 import { consumeChatStream } from "./ndjson";
 import {
   parseAuthResult,
@@ -65,6 +65,7 @@ import {
   type Conversation,
   parseConversation,
   parseConversations,
+  parseDiaryInvitation,
   type GlucoseReading,
   parseGlucoseReading,
   parseGlucoseReadings,
@@ -599,6 +600,34 @@ export class ApiClient {
     await this.mutateTokens(logoutVersion, () => this.tokenStore.clear());
   }
 
+  async getDiaryVisits(entryId?: string) {
+    const query = entryId ? '?entry_id=' + encodeURIComponent(entryId) : '';
+    const response = await this.authorizedFetch('/api/v1/fear-diary/visits' + query);
+    if (!response.ok) throw await this.apiError(response);
+    return parseVisits(await responseJson(response));
+  }
+
+  async changeDiaryVisit(visitId: string, messageId: string, change: { marked: boolean } | { grouped: boolean }) {
+    const url = '/api/v1/fear-diary/visits/' + encodeURIComponent(visitId) + '/' + encodeURIComponent(messageId);
+    const response = await this.authorizedFetch(url, { method: 'PUT', body: JSON.stringify(change) });
+    if (!response.ok) throw await this.apiError(response);
+  }
+
+  async latestDiaryInvitation(signal?: AbortSignal) {
+    const response = await this.authorizedFetch('/api/v1/fear-diary/invitation', { signal });
+    if (!response.ok) throw await this.apiError(response);
+    return parseDiaryInvitation(await responseJson(response));
+  }
+
+  async claimDiaryReminder(messageId: string, signal: AbortSignal) {
+    const url = '/api/v1/fear-diary/invitation/' + encodeURIComponent(messageId) + '/claim';
+    const response = await this.authorizedFetch(url, { method: 'POST', signal });
+    if (!response.ok) throw await this.apiError(response);
+    const result = await responseJson(response);
+    if (typeof result !== 'boolean') throw new Error('提醒状态格式有误');
+    return result;
+  }
+
   async getConversations(): Promise<Conversation[]> {
     const response = await this.authorizedFetch('/api/v1/chat/conversations');
     if (!response.ok) throw await this.apiError(response);
@@ -998,6 +1027,7 @@ export class ApiClient {
     signal?: AbortSignal,
     liveHeartRate?: LiveHeartRateReading | null,
     conversationId: string | null = null,
+    diaryMode: 'suggest' | 'auto' | 'discuss' = 'suggest',
   ): Promise<void> {
     const response = await this.authorizedFetch('/api/v1/chat/messages', {
       method: 'POST',
@@ -1006,6 +1036,7 @@ export class ApiClient {
         content,
         attachment_id: attachmentId,
         conversation_id: conversationId,
+        ...(diaryMode === "suggest" ? {} : { diary_mode: diaryMode }),
         live_heart_rate: liveHeartRate === undefined || liveHeartRate === null
           ? null
           : {
@@ -1311,9 +1342,9 @@ export class ApiClient {
     return parseEntry(await responseJson(response));
   }
 
-  async bookDiaryFollowUp(id: string, due: Date) {
+  async bookDiaryFollowUp(id: string, due: Date, topic?: string, previousVisit?: string) {
     const response = await this.authorizedFetch('/api/v1/fear-diary/' + encodeURIComponent(id) + '/follow-up', {
-      method: 'PUT', body: JSON.stringify({ due_at: due.toISOString() }),
+      method: 'PUT', body: JSON.stringify({ due_at: due.toISOString(), topic: topic?.trim() || undefined, previous_visit: previousVisit }),
     });
     if (!response.ok) throw await this.apiError(response);
     return parseDiaryFollowUp(await responseJson(response));

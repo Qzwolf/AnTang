@@ -1,6 +1,7 @@
 import { registerRootComponent } from 'expo';
 
 import './src/health-connect/background-health-sync';
+import './src/notifications/diary-background';
 import App from './App';
 
 // registerRootComponent calls AppRegistry.registerComponent('main', () => App);

@@ -5,6 +5,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Integer,
     String,
     Uuid,
@@ -30,6 +31,11 @@ class FearDiaryEntry(Base):
     def has_linked_cards(self) -> bool:
         return bool(self.card_ids)
 
+    grouped_visit_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("diary_visits.task_id", name="fk_diary_group_visit",
+                   use_alter=True, ondelete="SET NULL")
+    )
+    follow_up_topic: Mapped[str | None] = mapped_column(String(80))
     follow_up_task_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("proactive_care_tasks.id", ondelete="SET NULL"), unique=True
     )
@@ -39,6 +45,28 @@ class FearDiaryEntry(Base):
     summary: Mapped[str | None] = mapped_column(String(4002))
     reflection: Mapped[dict[str, str | None] | None] = mapped_column(JSONB(none_as_null=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class DiaryVisit(Base):
+    """Preserve the source of a delivered invitation across later bookings."""
+
+    __tablename__ = "diary_visits"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["user_id", "entry_id"], ["fear_diary_entries.user_id", "fear_diary_entries.id"],
+            ondelete="CASCADE",
+        ),
+    )
+    task_id: Mapped[UUID] = mapped_column(
+        ForeignKey("proactive_care_tasks.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[UUID] = mapped_column(Uuid, index=True)
+    entry_id: Mapped[UUID] = mapped_column(Uuid)
+    opening_id: Mapped[UUID] = mapped_column(
+        ForeignKey("messages.id", ondelete="CASCADE"), unique=True
+    )
+    topic: Mapped[str | None] = mapped_column(String(80))
+    marked_ids: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
 
 
 class PsychosocialAssessment(Base):

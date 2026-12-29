@@ -170,7 +170,7 @@ def build_glucose_read_tool(
                 }
                 for reading in readings
             ],
-            "note": "患者自己记的，可能漏记，不是连续监测。",
+            "note": "逐条查看来源，可能漏记，不是连续监测。",
         }
 
     return read_glucose_readings
@@ -212,7 +212,7 @@ def build_find_glucose_tool(
 
         患者说「上周三晚饭前那次多少」「这两天的夜里是不是偏低」时用它，`when`
         原样抄他的说法。认不出是哪一天时返回 `understood=false`，这时问他一句，
-        不要换成「最近七天」再答。数值单位 mmol/L，患者自己记的可能漏记。
+        不要换成「最近七天」再答。数值单位 mmol/L，按每次记录的来源说明，可能漏记。
         """
 
         async with sessions() as session:
@@ -278,7 +278,7 @@ def build_find_glucose_tool(
                 for row in rows
             ],
             "notes": list(query.notes),
-            "note": "患者自己记的，可能漏记；引他的原话说明是哪一次。",
+            "note": "逐条查看来源，可能漏记；引他的原话说明是哪一次。",
         }
 
     return find_glucose_readings
@@ -496,7 +496,7 @@ def build_glucose_write_tool(
         因为你念了一遍数字就以为已经存好了。
         **患者只报了一个数字、没说什么时候测的、也没说怎么测的时候，先问清楚再调
         这个工具**：先问「什么时候测的」，再问「怎么测的（指尖血 / 医院抽血 /
-        手环传感器）」，一次只问一件。患者说「记不清」就把时段记成大概时间
+        动态血糖传感器）」，一次只问一件。患者说「记不清」就把时段记成大概时间
         （time_precision=daypart），不要自己编钟点。
         写完后告诉患者「已经记进血糖记录，记录页能看到，也可以撤回」，不要编造
         没读到的数字，读不清的就不记并说明读不清。

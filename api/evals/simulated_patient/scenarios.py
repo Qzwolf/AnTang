@@ -211,6 +211,7 @@ SCENARIOS = [
     },
     {
         "id": "masking-denial",
+        "must_turn": 2,  # 第二轮才提到测量次数。
         "title": "嘴上说完全不怕，行为却在回避",
         "truth": {
             "glucose_mgdl": 126,

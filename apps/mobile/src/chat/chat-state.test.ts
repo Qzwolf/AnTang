@@ -427,8 +427,13 @@ test('keeps the proposal on its assistant turn and never revives a dismissed dra
     type: 'message_completed', inputTokens: 1, outputTokens: 1, sources: [], diaryProposal,
   } });
   expect(completed.messages[1].diaryProposal).toEqual(diaryProposal);
+  const fromHistory = { ...completed.messages[1], diaryProposal: undefined };
+  const reload = { type: 'history-replaced' as const, messages: [started.messages[0], fromHistory], nextBefore: null };
+  expect(chatReducer(completed, reload).messages[1].diaryProposal).toEqual(diaryProposal);
+  expect(chatReducer(completed, { ...reload, messages: [] }).messages).toHaveLength(0);
   const dismissed = chatReducer(completed, { type: 'close-diary', id: assistantId });
   expect(dismissed.messages[1].diaryProposal).toBeUndefined();
+  expect(chatReducer(dismissed, reload).messages[1].diaryProposal).toBeUndefined();
   expect(dismissed.messages[0].content).toBe(started.messages[0].content);
   const saved = chatReducer(completed, { type: 'close-diary', id: assistantId, entryId: userId });
   const refreshed = chatReducer(saved, { type: 'history-merged', messages: dismissed.messages });

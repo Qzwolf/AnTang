@@ -12,6 +12,7 @@ from antang_api.models import (
     AgentRunStatus,
     CarePlan,
     CarePlanStatus,
+    Conversation,
     Message,
     MessageRole,
     MessageStatus,
@@ -380,9 +381,13 @@ async def record_user_activity(
     ):
         raise RuntimeError("record_user_activity 需要当前用户已保存的真实消息")
 
+    # An intervening regular chat must neither consume nor hide a diary reply.
+    thread = await session.get(Conversation, message.conversation_id) if message.conversation_id else None
+    previous = select(Message).where(Message.user_id == user_id, Message.id < message.id)
+    if thread and thread.kind == "care":
+        previous = previous.where(Message.conversation_id == thread.id)
     previous_message = await session.scalar(
-        select(Message)
-        .where(Message.user_id == user_id, Message.id < message.id)
+        previous
         .order_by(Message.id.desc())
         .limit(1)
     )
@@ -400,7 +405,9 @@ async def record_user_activity(
                 AgentRun.status == AgentRunStatus.COMPLETED,
             )
         )
-        if replied_task is not None and replied_task.response_message_id is None:
+        if (replied_task is not None and replied_task.response_message_id is None
+                and (replied_task.kind != ProactiveCareTaskKind.DIARY_FOLLOW_UP
+                     or message.conversation_id == previous_message.conversation_id)):
             replied_task.response_message_id = message.id
 
     await schedule_routine_check_in(

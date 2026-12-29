@@ -615,3 +615,103 @@ async def test_a_slow_retain_is_cut_off_and_the_cursor_stays_put(
     # 游标没前进，下一段还会把这段补上。
     assert await db_session.get(CompanionMemoryCursor, user_id) is None
     assert client.recall_calls == []
+
+
+async def test_api_retain_does_not_block_and_deduplicates_across_workers(
+    committed_user_id: UUID,
+) -> None:
+    from antang_api.database import session_factory
+    from antang_api.companion_memory import lock_memory_bank
+
+    uid = committed_user_id
+    gate, entered = asyncio.Event(), asyncio.Event()
+
+    class Paused(FakeHindsight):
+        async def aretain(self, **kwargs: Any) -> SimpleNamespace:
+            entered.set()
+            await gate.wait()
+            return await super().aretain(**kwargs)
+
+    client = Paused()
+    first, second = build_memory(client, "online"), build_memory(client, "online")
+    first.background_sessions = second.background_sessions = session_factory
+    async with session_factory() as session:
+        for _ in range(2):
+            await create_turn(session, uid, "旧消息", "收到")
+        end, _ = await create_turn(session, uid, "旧消息", "收到")
+        current_id = (await create_current_message(session, uid, "本轮")).id
+        end_id = end.id
+        await session.commit()
+        try:
+            assert await asyncio.wait_for(first.prepare_context(session, uid, current_id), 2) == ""
+            await asyncio.wait_for(entered.wait(), 2)
+            assert not await lock_memory_bank(session, uid, wait=False)
+            assert await session.get(CompanionMemoryCursor, uid) is None
+            assert await second.prepare_context(session, uid, current_id) == ""
+            await asyncio.wait_for(asyncio.gather(*second._pending.values()), 2)
+            gate.set()
+            await asyncio.wait_for(asyncio.gather(*first._pending.values()), 2)
+            cursor = await session.get(CompanionMemoryCursor, uid)
+            assert cursor and cursor.through_message_id == end_id
+            assert len(client.retain_calls) == 1
+            assert "本轮" not in client.retain_calls[0]["content"]
+        finally:
+            gate.set()
+            await first.aclose()
+            await second.aclose()
+
+
+async def test_background_failure_retries_same_segment(committed_user_id: UUID) -> None:
+    from antang_api.database import session_factory
+
+    uid = committed_user_id
+    client = FakeHindsight()
+    memory = build_memory(client, "online")
+    memory.background_sessions = session_factory
+    async with session_factory() as session:
+        for _ in range(3):
+            await create_turn(session, uid, "旧消息", "收到")
+        current_id = (await create_current_message(session, uid, "本轮")).id
+        await session.commit()
+        for error in (RuntimeError("fake"), None):
+            client.retain_error = error
+            assert await memory.prepare_context(session, uid, current_id) == ""
+            await asyncio.gather(*memory._pending.values())
+            assert (await session.get(CompanionMemoryCursor, uid) is None) == (error is not None)
+        assert len(client.retain_calls) == 2
+        assert client.retain_calls[0]["document_id"] == client.retain_calls[1]["document_id"]
+    await memory.aclose()
+
+
+async def test_recall_budget_is_shorter_only_for_interactive_chat(db_session, monkeypatch):
+    memory = build_memory(FakeHindsight(), "online")
+    user = await create_user(db_session, "short_recall")
+    end, _ = await create_turn(db_session, user.id, "问题", "回复")
+    current = await create_current_message(db_session, user.id, "继续")
+    uid, mid = user.id, current.id
+    db_session.add(CompanionMemoryCursor(user_id=uid, through_message_id=end.id))
+    await db_session.commit()
+    original = memory._recall
+    budgets = []
+
+    async def capture(*args, **kwargs):
+        budgets.append(kwargs.get("timeout", memory.recall_timeout_seconds))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "_recall", capture)
+    await memory.prepare_context(db_session, uid, mid)
+    await memory.recall_for_proactive(db_session, uid, query="问候", query_timestamp=datetime.now(timezone.utc))
+    memory.recall_timeout_seconds = 0.4
+    await memory.prepare_context(db_session, uid, mid)
+    assert budgets == [1.5, 8.0, 0.4]
+
+
+async def test_late_retain_skips_removed_account():
+    from antang_api.database import session_factory
+    client = FakeHindsight()
+    memory = build_memory(client, "online")
+    await memory._retain_later(
+        session_factory, uuid4(), None,
+        (uuid4(), uuid4(), datetime.now(timezone.utc), "未发送"),
+    )
+    assert not client.retain_calls

@@ -54,6 +54,7 @@ from antang_api.models import (
     AgentRunStatus,
     CarePlan,
     CarePlanStatus,
+    Conversation,
     ConversationSummary,
     LoginSession,
     Message,
@@ -78,7 +79,7 @@ from antang_api.proactive_care.heart_rate_shadow import (
     HeartRateShadowResult,
     evaluate_heart_rate_shadow,
 )
-from antang_api.models.psychosocial import FearDiaryEntry
+from antang_api.models.psychosocial import DiaryVisit, FearDiaryEntry
 from antang_api.proactive_care.actions import suggested_action
 from antang_api.proactive_care.quota import weekly_quota
 from antang_api.models.proactive_care import PSYCHOLOGICAL_CONTACT_KINDS
@@ -669,6 +670,13 @@ class ProactiveCareProcessor:
                 memory_query = behavior_signal.label
             elif task.kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
                 trigger = {"kind": task.kind.value}
+                # Never infer consent from a saved diary or a previous conversation.
+                topic = await session.scalar(select(FearDiaryEntry.follow_up_topic).where(
+                    FearDiaryEntry.user_id == task.user_id,
+                    FearDiaryEntry.follow_up_task_id == task.id,
+                ))
+                if topic:
+                    trigger["topic"] = topic
                 memory_query = ""
             elif task.kind == ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP:
                 if dual_risk is None:
@@ -847,7 +855,7 @@ class ProactiveCareProcessor:
             await session.commit()
 
         if task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
-            # A neutral invitation needs neither prior chat nor the contents of the diary.
+            # Only the topic explicitly entered at booking may accompany the invitation.
             context_payload = {"must_send": True, "trigger": trigger}
         else:
             async with self._sessions() as session:
@@ -1358,7 +1366,18 @@ class ProactiveCareProcessor:
             result_message: Message | None = None
             if message is not None:
                 # 主动关怀单独落进一段「关怀消息」会话，侧边栏里和患者自己开的对话分开。
-                care = await care_conversation(session, user_id)
+                source = None
+                if task_kind == ProactiveCareTaskKind.DIARY_FOLLOW_UP:
+                    source = (await session.scalars(select(FearDiaryEntry).where(
+                        FearDiaryEntry.user_id == user_id,
+                        FearDiaryEntry.follow_up_task_id == task.id,
+                    ))).one()
+                    care = Conversation(user_id=user_id, kind="care", is_diary_visit=True,
+                                        title="日记回访")
+                    session.add(care)
+                    await session.flush()
+                else:
+                    care = await care_conversation(session, user_id)
                 result_message = Message(
                     client_message_id=None,
                     user_id=user_id,
@@ -1377,6 +1396,10 @@ class ProactiveCareProcessor:
                 await touch_conversation(session, care, at=finished_at)
                 session.add(result_message)
                 await session.flush()
+
+                if source is not None:
+                    session.add(DiaryVisit(task_id=task.id, user_id=user_id, entry_id=source.id,
+                                           opening_id=result_message.id, topic=source.follow_up_topic))
 
                 installation_rows = list(
                     await session.execute(

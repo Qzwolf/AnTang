@@ -6,9 +6,9 @@ from uuid import UUID
 
 from hindsight_client import Hindsight
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from antang_api.models import (
@@ -18,7 +18,18 @@ from antang_api.models import (
     Message,
     MessageRole,
     MessageStatus,
+    User,
 )
+
+
+async def lock_memory_bank(session: AsyncSession, user_id: UUID, *, wait: bool) -> bool:
+    """Serialize a user's external writes and account removal across API workers."""
+    statement = (
+        "SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"
+        if wait else "SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 0))"
+    )
+    result = await session.scalar(text(statement), {"key": f"antang:memory:{user_id}"})
+    return wait or bool(result)
 
 
 class CompanionMemory:
@@ -34,7 +45,10 @@ class CompanionMemory:
         recall_max_tokens: int,
         recall_timeout_seconds: float = 8.0,
         retain_timeout_seconds: float = 25.0,
+        background_sessions: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
+        self.background_sessions = background_sessions
+        self._pending: dict[UUID, asyncio.Task[None]] = {}
         self.client = client
         self.mode = mode
         self.retain_user_turns = retain_user_turns
@@ -52,7 +66,7 @@ class CompanionMemory:
         user_id: UUID,
         current_message_id: UUID,
     ) -> str:
-        """同步旧对话并返回与当前消息相关的记忆；shadow 模式只写不读。"""
+        """安排旧对话写入并召回已有记忆；shadow 模式只写不读。"""
 
         if self.mode == "disabled":
             return ""
@@ -154,70 +168,23 @@ class CompanionMemory:
                 f"{'用户' if role == MessageRole.USER else '助手'}：{content}"
                 for _, role, content in segment_messages
             ]
-            retain_started_at = time.perf_counter()
-            try:
-                retain_response = await asyncio.wait_for(
-                    self.client.aretain(
-                        bank_id=f"antang-user-{user_id}",
-                        content="\n".join(segment_lines),
-                        timestamp=segment_turns[-1].user_created_at,
-                        context=(
-                            "安糖心语的陪伴对话。助手内容只用于理解用户话语，"
-                            "不能当作用户事实。"
-                        ),
-                        document_id=f"chat-segment-{segment_end_message_id}",
-                        metadata={
-                            "source": "antang_chat",
-                            "start_message_id": str(segment_messages[0][0]),
-                            "through_message_id": str(segment_end_message_id),
-                        },
-                        update_mode="replace",
-                        retain_async=False,
-                    ),
-                    timeout=self.retain_timeout_seconds,
-                )
-                if (
-                    not retain_response.success
-                    or retain_response.var_async
-                    or retain_response.items_count != 1
-                ):
-                    raise RuntimeError("Hindsight 没有同步写入完整对话段")
-            except TimeoutError:
-                logger.bind(
-                    user_id=str(user_id),
-                    timeout_seconds=self.retain_timeout_seconds,
-                ).warning("companion_memory_retain_timeout")
-                # 记忆没写完不影响这一轮回答；影子模式和非影子模式都先放行，
-                # 下一段会把这段对话重新补上（游标还没前进）。
-                return ""
-            except Exception as error:
-                if self.mode != "shadow":
-                    raise
-                logger.bind(
-                    user_id=str(user_id),
-                    error_type=type(error).__name__,
-                    latency_ms=round((time.perf_counter() - retain_started_at) * 1000),
-                ).error("companion_memory_shadow_retain_failed")
-                return ""
-
-            logger.bind(
-                user_id=str(user_id),
-                mode=self.mode,
-                latency_ms=round((time.perf_counter() - retain_started_at) * 1000),
-            ).info("companion_memory_retained")
-            await session.execute(
-                insert(CompanionMemoryCursor)
-                .values(
-                    user_id=user_id,
-                    through_message_id=segment_end_message_id,
-                )
-                .on_conflict_do_update(
-                    index_elements=[CompanionMemoryCursor.user_id],
-                    set_={"through_message_id": segment_end_message_id},
-                )
+            segment = (
+                segment_end_message_id,
+                segment_messages[0][0],
+                segment_turns[-1].user_created_at,
+                "\n".join(segment_lines),
             )
-            await session.commit()
-            has_memory = True
+            if self.background_sessions is None:
+                if not await self._retain(session, user_id, *segment):
+                    return ""
+                has_memory = True
+            elif user_id not in self._pending and len(self._pending) < 2:
+                # Bounded work per worker. A busy worker leaves the cursor for the next turn.
+                task = asyncio.create_task(self._retain_later(
+                    self.background_sessions, user_id, cursor_message_id, segment,
+                ))
+                self._pending[user_id] = task
+                task.add_done_callback(lambda _: self._pending.pop(user_id, None))
 
         if self.mode == "shadow" or not has_memory:
             return ""
@@ -231,7 +198,110 @@ class CompanionMemory:
             user_id,
             query="\n".join(query_parts),
             query_timestamp=current_created_at,
+            timeout=min(1.5, self.recall_timeout_seconds),
         )
+
+    async def aclose(self) -> None:
+        pending = list(self._pending.values())
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _retain_later(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        user_id: UUID,
+        expected_cursor: UUID | None,
+        segment: tuple[UUID, UUID, datetime, str],
+    ) -> None:
+        try:
+            async with sessions() as session:
+                if not await lock_memory_bank(session, user_id, wait=False):
+                    return
+                if await session.get(User, user_id) is None:
+                    return
+                cursor = await session.get(CompanionMemoryCursor, user_id)
+                if (cursor.through_message_id if cursor else None) != expected_cursor:
+                    return
+                await self._retain(session, user_id, *segment)
+        except Exception as error:
+            logger.bind(error_type=type(error).__name__).warning(
+                "companion_memory_background_retain_failed"
+            )
+
+    async def _retain(
+        self,
+        session: AsyncSession,
+        user_id: UUID,
+        segment_end_message_id: UUID,
+        start_id: UUID,
+        timestamp: datetime,
+        content: str,
+    ) -> bool:
+        retain_started_at = time.perf_counter()
+        try:
+            retain_response = await asyncio.wait_for(
+                self.client.aretain(
+                    bank_id=f"antang-user-{user_id}",
+                    content=content,
+                    timestamp=timestamp,
+                    context=(
+                        "安糖心语的陪伴对话。助手内容只用于理解用户话语，"
+                        "不能当作用户事实。"
+                    ),
+                    document_id=f"chat-segment-{segment_end_message_id}",
+                    metadata={
+                        "source": "antang_chat",
+                        "start_message_id": str(start_id),
+                        "through_message_id": str(segment_end_message_id),
+                    },
+                    update_mode="replace",
+                    retain_async=False,
+                ),
+                timeout=self.retain_timeout_seconds,
+            )
+            if (
+                not retain_response.success
+                or retain_response.var_async
+                or retain_response.items_count != 1
+            ):
+                raise RuntimeError("Hindsight 没有同步写入完整对话段")
+        except TimeoutError:
+            logger.bind(
+                user_id=str(user_id),
+                timeout_seconds=self.retain_timeout_seconds,
+            ).warning("companion_memory_retain_timeout")
+            # 记忆没写完不影响这一轮回答；影子模式和非影子模式都先放行，
+            # 下一段会把这段对话重新补上（游标还没前进）。
+            return False
+        except Exception as error:
+            if self.mode != "shadow":
+                raise
+            logger.bind(
+                user_id=str(user_id),
+                error_type=type(error).__name__,
+                latency_ms=round((time.perf_counter() - retain_started_at) * 1000),
+            ).error("companion_memory_shadow_retain_failed")
+            return False
+
+        logger.bind(
+            user_id=str(user_id),
+            mode=self.mode,
+            latency_ms=round((time.perf_counter() - retain_started_at) * 1000),
+        ).info("companion_memory_retained")
+        await session.execute(
+            insert(CompanionMemoryCursor)
+            .values(
+                user_id=user_id,
+                through_message_id=segment_end_message_id,
+            )
+            .on_conflict_do_update(
+                index_elements=[CompanionMemoryCursor.user_id],
+                set_={"through_message_id": segment_end_message_id},
+            )
+        )
+        await session.commit()
+        return True
 
     async def recall_for_proactive(
         self,
@@ -262,7 +332,10 @@ class CompanionMemory:
         *,
         query: str,
         query_timestamp: datetime,
+        timeout: float | None = None,
     ) -> str:
+        if timeout is None:
+            timeout = self.recall_timeout_seconds
         recall_started_at = time.perf_counter()
         try:
             recall_response = await asyncio.wait_for(
@@ -279,13 +352,13 @@ class CompanionMemory:
                     include_source_facts=False,
                     prefer_observations=True,
                 ),
-                timeout=self.recall_timeout_seconds,
+                timeout=timeout,
             )
         except TimeoutError:
             # 超时不当故障抛给用户：这一轮没有记忆照样能回答。
             logger.bind(
                 user_id=str(user_id),
-                timeout_seconds=self.recall_timeout_seconds,
+                timeout_seconds=timeout,
                 latency_ms=round((time.perf_counter() - recall_started_at) * 1000),
             ).warning("companion_memory_recall_timeout")
             return ""

@@ -158,6 +158,26 @@ async function openReflection() {
   await write('当时发生了什么', '和朋友约好去散步。');
 }
 
+test('回应先保存再预览，保存失败时保留回答，不发消息也不创建回访', async () => {
+  const discuss = jest.fn();
+  await act(async () => tree.update(<FearDiary api={api} onOpenChat={openChat} discuss={discuss} />));
+  await openReflection();
+  await write('当时的念头', '如果大家都围着看呢？');
+  await tap('下一步');
+  await tap('下一步');
+  api.reviewFearDiary.mockResolvedValue({ kind: 'question', question: 'support', text: '希望对方怎么帮你？' });
+  await tap('请糖糖问我一句');
+  await write('我的回答（选填）', '我吃糖时请在旁边陪我一会儿');
+  api.saveFearDiary.mockRejectedValueOnce(new Error('没保存成功')).mockImplementation(async (id, draft) => ({ id, ...draft }));
+  await tap('保存并让糖糖回应');
+  expect(discuss).not.toHaveBeenCalled();
+  expect(control('我的回答（选填）').props.value).toContain('吃糖');
+  await tap('保存并让糖糖回应');
+  expect(discuss).toHaveBeenCalledTimes(1);
+  expect(discuss.mock.calls[0][0]).toContain('糖糖刚才问我　希望对方怎么帮你？\n我的回答　我吃糖时请在旁边陪我一会儿');
+  expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
+});
+
 test('自主回顾可以只写情境和念头，不读取卡片、AI 或传感器', async () => {
   await openReflection();
   expect(control('下一步').props.disabled).toBe(true);
@@ -275,4 +295,28 @@ test('从聊天卡片回顾同一件事，补写结果时沿用原日记', async
   expect(api.reviewFearDiary).not.toHaveBeenCalled();
   expect(api.saveFearDiary).not.toHaveBeenCalled();
   expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
+});
+
+
+test('只把点选的日记交给对话预览，不包含其他日记或预约信息', async () => {
+  const discuss = jest.fn();
+  const change = jest.fn();
+  const preference = { change, enabled: false, error: '', pending: false };
+  api.getFearDiary.mockResolvedValue([
+    { id: 'one', created_at: new Date().toISOString(), note: '昨天打球前很紧张', answer: '后来找朋友聊了聊' },
+    { id: 'two', created_at: new Date().toISOString(), note: '另一条私人内容' },
+  ]);
+  await act(async () => {
+    tree.update(<FearDiary key="new" api={api} onOpenChat={openChat} preference={preference}
+      discuss={discuss} openDiary />);
+  });
+  await act(async () => control('聊天自动记日记').props.onValueChange(true));
+  expect(change).toHaveBeenCalledWith(true);
+  expect(discuss).not.toHaveBeenCalled();
+  await act(async () => tree.root.findAllByProps({ accessibilityLabel: '和糖糖聊聊' })[0].props.onPress());
+  const text = discuss.mock.calls[0][0];
+  expect(text).toContain('昨天打球前很紧张');
+  expect(text).toContain('后来找朋友聊了聊');
+  expect(text).not.toContain('另一条私人内容');
+  expect(api.reviewFearDiary).not.toHaveBeenCalled();
 });

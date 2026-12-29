@@ -169,6 +169,16 @@ def test_core_prompt_handles_over_correction_without_blame() -> None:
     assert "不要夸“补得对”" in SYSTEM_PROMPT
 
 
+def test_diary_conversation_focuses_on_safety_and_the_answer_without_draft_instructions():
+    prompt = render_core_system_prompt("{}", offer_diary=False)
+    assert "propose_diary_cards" not in prompt
+    assert "第一轮就回应具体做法" in prompt
+    assert "先具体回应对方写的回答" in prompt
+    assert "不能安全吞咽时禁止口服" in prompt
+    assert "床头备 15 克" not in prompt
+    assert "不要二选一" in prompt
+
+
 def test_core_prompt_checks_denial_instead_of_agreeing() -> None:
     assert "不要附和这句话就直接收尾" in SYSTEM_PROMPT
     assert "这是核对，不是揭穿" in SYSTEM_PROMPT

@@ -164,6 +164,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 app.state.companion_memory = CompanionMemory(
                     hindsight_client,
                     mode=settings.hindsight_mode,
+                    background_sessions=session_factory,
                     retain_user_turns=settings.hindsight_retain_user_turns,
                     recall_budget=settings.hindsight_recall_budget,
                     recall_max_tokens=settings.hindsight_recall_max_tokens,
@@ -176,7 +177,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     tools=core_tools,
                     middleware=(tool_middleware,),
                 )
-                yield
+                try:
+                    yield
+                finally:
+                    await app.state.companion_memory.aclose()
 
     finally:
         await hindsight_client.aclose()

@@ -2350,8 +2350,9 @@ async def test_a_signal_comes_with_one_small_thing_to_do(
             assert task.status == ProactiveCareTaskStatus.COMPLETED
 
 
+@pytest.mark.parametrize("topic", [None, "和朋友打羽毛球时的担心"])
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_user_id, cancel):
+async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_user_id, cancel, topic):
     from antang_api.models.psychosocial import FearDiaryEntry
     from antang_api.routers.fear_diary import _cancel_pending
 
@@ -2368,7 +2369,7 @@ async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_
         await session.flush()
         task_id = task.id
         session.add(FearDiaryEntry(user_id=committed_user_id, id=entry_id, note="只给自己看的话",
-                                   follow_up_task_id=task_id))
+                                   follow_up_topic=topic, follow_up_task_id=task_id))
         await session.commit()
 
     async def revoke():
@@ -2385,18 +2386,51 @@ async def test_diary_worker_uses_only_invitation_and_rechecks_consent(committed_
         companion_memory=cast(Any, memory), token_model=cast(Any, FakeTokenModel()), model_name="test-model")
     assert await ProactiveCareWorker(process_task=processor.process).run_once(now=now)
     assert json.loads(draft.calls[0][0]["messages"][0].content) == {
-        "trigger": {"kind": "diary_follow_up"}, "must_send": True,
+        "trigger": {"kind": "diary_follow_up", **({"topic": topic} if topic else {})}, "must_send": True,
     }
+    assert "只给自己看的话" not in audit.calls[0][0]["messages"][0].content
     assert not memory.calls
     async with session_factory() as session:
         sent = await session.scalar(select(Message).where(Message.user_id == committed_user_id))
         task = await session.get(ProactiveCareTask, task_id)
         assert task
+        from antang_api.psychosocial.visits import history
+        visits = await history(session, committed_user_id)
         if cancel:
+            assert not visits
             assert sent is None and task.status == ProactiveCareTaskStatus.CANCELLED
         else:
             assert sent and sent.proactive_reason and "担心日记" in sent.proactive_reason
             assert task.status == ProactiveCareTaskStatus.COMPLETED
+            from antang_api.proactive_care.diary_reminders import latest_invitation, reserve_local_reminder
+
+            moment = datetime.now(timezone.utc)
+            pointer = await latest_invitation(session, committed_user_id, moment)
+            assert pointer and pointer.message_id == sent.id and pointer.conversation_id == sent.conversation_id
+            assert len(visits) == 1 and visits[0].entry_id == entry_id and visits[0].dedicated
+            assert visits[0].messages[0].id == sent.id and visits[0].topic == topic
+            from antang_api.conversations import list_conversations
+            sidebar = await list_conversations(session, committed_user_id)
+            assert any(c.id == sent.conversation_id and c.title == "日记回访" for c in sidebar)
+            assert not await list_conversations(session, uuid4())
+            assert set(pointer.model_dump()) == {"message_id", "conversation_id", "sent_at"}
+            assert await latest_invitation(session, uuid4(), moment) is None
+            assert not await reserve_local_reminder(session, committed_user_id, uuid4(), moment)
+            assert not await reserve_local_reminder(session, committed_user_id, sent.id, moment + timedelta(hours=3))
+            prefs = await session.get(ProactiveCareSettings, committed_user_id)
+            assert prefs
+            prefs.psychological_contacts_paused = True
+            assert await latest_invitation(session, committed_user_id, moment) is None
+            prefs.psychological_contacts_paused = False
+            prefs.quiet_hours_start = datetime.min.time()
+            prefs.quiet_hours_end = datetime.max.time()
+            await session.flush()
+            assert not await reserve_local_reminder(session, committed_user_id, sent.id, moment)
+            prefs.quiet_hours_end = prefs.quiet_hours_start
+            await session.flush()
+            assert await reserve_local_reminder(session, committed_user_id, sent.id, moment)
+            await session.flush()
+            assert not await reserve_local_reminder(session, committed_user_id, sent.id, moment)
 
 
 @pytest.mark.parametrize("limit", ["weekly", "daily", "quiet"])

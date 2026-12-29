@@ -232,3 +232,42 @@ def test_extract_proactive_result_requires_usage_metadata() -> None:
 
     with pytest.raises(RuntimeError, match="usage_metadata"):
         extract_proactive_result(state, ProactiveCareAudit)
+
+
+def _plain(body: str) -> AIMessage:
+    return AIMessage(content=body, usage_metadata={"input_tokens": 11, "output_tokens": 7, "total_tokens": 18})
+
+
+async def test_diary_plain_json_and_fenced_rejection_preserve_audit_and_tokens():
+    trigger = '{"must_send":true,"trigger":{"kind":"diary_follow_up"}}'
+    agent = build_proactive_care_agent(StructuredOutputFakeModel(responses=[
+        _plain('```json\n{"action":"send","message":"后来怎么样了？","reason":"回访"}\n```\n')
+    ]), InMemorySaver())
+    config, context = _context()
+    state = await agent.ainvoke({"messages": [HumanMessage(content=trigger)]}, config=config, context=context)
+    decision, sent, received = extract_proactive_result(cast(dict[str, Any], state), ProactiveCareDecision)
+    assert decision.message == "后来怎么样了？" and (sent, received) == (11, 7)
+    audit = build_proactive_care_auditor(StructuredOutputFakeModel(responses=[
+        _plain('{"decision":"reject","reason":"不合适"}')
+    ]), InMemorySaver())
+    config, context = _context()
+    state2 = await audit.ainvoke({"messages": [HumanMessage(content='{"context":'+trigger+'}')]},
+                                 config=config, context=context)
+    result, _, _ = extract_proactive_result(cast(dict[str, Any], state2), ProactiveCareAudit)
+    assert result.decision == "reject"
+
+
+@pytest.mark.parametrize("raw", [
+    '说明 {"decision":"approve","reason":"好"}',
+    '{"decision":"approve","reason":"好","extra":true}',
+    '{"decision":"reject","decision":"approve","reason":"好"}',
+    '{"decision":"approve"}',
+    '{"action":"send","message":"你好","reason":"发送"}',
+])
+async def test_invalid_diary_review_never_means_approved(raw):
+    audit = build_proactive_care_auditor(StructuredOutputFakeModel(responses=[_plain(raw)]), InMemorySaver())
+    config, context = _context()
+    with pytest.raises(ModelCallLimitExceededError):
+        await audit.ainvoke({"messages": [HumanMessage(
+            content='{"context":{"trigger":{"kind":"diary_follow_up"}}}'
+        )]}, config=config, context=context)

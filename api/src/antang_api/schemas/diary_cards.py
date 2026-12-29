@@ -49,9 +49,22 @@ class DiaryCards(BaseModel):
             raise ValueError("请合并同一行为")
         return self
 
-    def quoted_in(self, message: str) -> bool:
-        phrases = [self.situation, self.thought, self.feeling, *(a.text for a in self.actions)]
-        return all(part in message for part in phrases if part)
+    def match_quotes(self, message: str) -> "DiaryCards | None":
+        def excerpt(text: str) -> str:
+            if text in message:
+                return text
+            return text.strip('“”‘’「」"。，、！？,!? ').strip()
+
+        fields = {key: excerpt(text) for key, text in (
+            ("situation", self.situation), ("thought", self.thought), ("feeling", self.feeling),
+        ) if text}
+        actions = [a.model_copy(update={"text": excerpt(a.text)}) for a in self.actions]
+        phrases = [*fields.values(), *(a.text for a in actions)]
+        if any(not part or part not in message for part in phrases):
+            return None
+        if len({a.text for a in actions}) != len(actions):
+            return None
+        return self.model_copy(update={**fields, "actions": actions})
 
 
 class ChatDiaryProposal(DiaryCards):

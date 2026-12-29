@@ -25,6 +25,7 @@ import {
   KeyboardAvoidingView,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -32,6 +33,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
+import { DiaryDiscussion } from '../psychosocial/DiaryDiscussion';
 import { DiaryFollowUp } from '../psychosocial/DiaryFollowUp';
 import { ChatDiaryCard } from '../psychosocial/ChatDiaryCard';
 import { ApiClient, ApiError, errorMessage, type LiveHeartRateReading } from '../api/client';
@@ -71,6 +73,8 @@ import { GlucoseImportScreen } from '../glucose/GlucoseImportScreen';
 import { useLiveHeartRateControllerOrNull } from '../live-heart-rate/LiveHeartRateProvider';
 import type { LiveHeartRateController } from '../live-heart-rate/use-live-heart-rate';
 import { AppMenu, type ConversationAnchor } from '../navigation/app-menu';
+import { DiaryVisits } from '../psychosocial/DiaryVisits';
+import { DiaryInbox } from '../notifications/DiaryInbox';
 import { useNotifications } from '../notifications/use-notifications';
 import { CareSettingsModal } from '../proactive-care/care-settings-modal';
 import { SettingsScreen } from '../settings/settings-screen';
@@ -83,6 +87,14 @@ import { colors, radii, spacing, typefaces } from '../ui/theme';
 type Props = {
   api: ApiClient;
   user: User;
+  chatVisible?: boolean;
+  visitRequest?: string | null;
+  clearVisitRequest?: () => void;
+  autoDiary?: boolean;
+  discussion?: string | null;
+  closeDiscussion?: () => void;
+  onDiarySaved?: () => void;
+  onOpenDiary?: () => void;
   /** 手环两条通道挂在 App 外壳上，这里只用来展示关怀设置与看板。 */
   healthConnect: HealthConnectController;
   gadgetbridge: GadgetbridgeController;
@@ -115,6 +127,10 @@ const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
   hour12: false,
 });
+
+function diaryModeArgs(mode: 'suggest' | 'auto' | 'discuss'): [] | ['auto' | 'discuss'] {
+  return mode === 'suggest' ? [] : [mode];
+}
 
 function localDay(value: string): string {
   const date = new Date(value);
@@ -198,25 +214,8 @@ export function currentLiveHeartRate(
   };
 }
 
-export function ChatScreen({
-  api,
-  user,
-  pageRequest = null,
-  onOpenProfile,
-  healthConnect,
-  gadgetbridge,
-}: Props) {
-  // 实时心率会话由 App 外壳的 LiveHeartRateProvider 提供，四个 tab 共用一条 BLE 连接。
-  return (
-    <ChatScreenContent
-      api={api}
-      gadgetbridge={gadgetbridge}
-      healthConnect={healthConnect}
-      onOpenProfile={onOpenProfile}
-      pageRequest={pageRequest}
-      user={user}
-    />
-  );
+export function ChatScreen(props: Props) {
+  return <ChatScreenContent {...props} />;
 }
 
 function ChatScreenContent({
@@ -225,11 +224,19 @@ function ChatScreenContent({
   onOpenProfile,
   healthConnect,
   gadgetbridge,
+  chatVisible = true,
+  visitRequest, clearVisitRequest,
+  autoDiary = false,
+  discussion,
+  closeDiscussion,
+  onDiarySaved,
+  onOpenDiary,
   pageRequest = null,
 }: Props) {
   // 会话由 App 外壳提供；单独渲染聊天页（例如测试里）时没有 Provider，就当成没有心率。
   const liveHeartRate = useLiveHeartRateControllerOrNull();
   const [state, dispatch] = useReducer(chatReducer, initialChatState);
+  const [diarySourceId, setDiarySourceId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [historyReady, setHistoryReady] = useState(false);
   const [targetMessageId, setTargetMessageId] = useState<string | null>(null);
@@ -244,6 +251,10 @@ function ChatScreenContent({
   const [importNotice, setImportNotice] = useState<string | null>(null);
   const [showCamera, setShowCamera] = useState(false);
   const [showReportPicker, setShowReportPicker] = useState(false);
+  const [showVisits, setShowVisits] = useState(false);
+  const [otherCare, setOtherCare] = useState<string | null>(null);
+  const [inVisit, setInVisit] = useState(false);
+  const openSequence = useRef(0);
   const [showMenu, setShowMenu] = useState(false);
   const [showPatientAccess, setShowPatientAccess] = useState(false);
   const [keyboardVisible, setKeyboardVisible] = useState(false);
@@ -358,6 +369,7 @@ function ChatScreenContent({
   }, [api, conversationId, refreshHealthProfileCards]);
 
   const applyLatest = useCallback((page: MessageHistory) => {
+    setInVisit(!!page.diaryConversationId);
     dispatch({
       type: 'history-replaced',
       messages: page.messages,
@@ -442,16 +454,21 @@ function ChatScreenContent({
   }, [api, conversationId]);
 
   const openConversation = useCallback(
-    async (id: string) => {
+    async (id: string, reload = false) => {
       if (streamController.current !== null) return;
       setShowMenu(false);
       // 点的就是当前这段：不用重拉，否则整屏消息会闪一下。
-      if (id === conversationId && historyReady) return;
-      setConversationId(id);
+      if (!reload && id === conversationId && historyReady) return;
+      const sequence = ++openSequence.current;
       dispatch({ type: 'history-loading' });
       try {
-        applyLatest(await api.getMessages(null, id));
+        const page = await api.getMessages(null, id);
+        if (sequence !== openSequence.current) return;
+        setConversationId(id);
+        setOtherCare(current => current === id ? null : current);
+        applyLatest(page);
       } catch (error) {
+        if (sequence !== openSequence.current) return;
         dispatch({ type: 'history-failed', message: errorMessage(error) });
       }
     },
@@ -463,7 +480,9 @@ function ChatScreenContent({
     try {
       const conversation = await api.startConversation();
       setConversations((current) => [conversation, ...current]);
+      openSequence.current++;
       setConversationId(conversation.id);
+      setInVisit(false);
       setShowMenu(false);
       dispatch({
         type: 'history-replaced',
@@ -482,6 +501,12 @@ function ChatScreenContent({
     conversationId,
     historyReady: historyReady && !state.historyLoading,
     streamActive: state.pendingRequestId !== null,
+    onVisit: id => void openConversation(id, true),
+    onOtherCare: (id, opened) => {
+      if (opened) void openConversation(id, true);
+      else setOtherCare(id);
+    },
+    inVisit,
     onMessages: mergeNotificationMessages,
     onError: reportNotificationError,
   });
@@ -529,6 +554,15 @@ function ChatScreenContent({
   }, []);
   const voice = useVoiceInput(transcribeVoice, handleTranscript);
   const voiceBusy = voice.phase !== 'idle';
+  useEffect(() => {
+    if (!visitRequest || !historyReady || busy || voiceBusy || !chatVisible) return;
+    // Wait for the tab and the closing history sheet to finish switching.
+    const frame = requestAnimationFrame(() => {
+      clearVisitRequest?.();
+      void openConversation(visitRequest, true);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [visitRequest, historyReady, busy, voiceBusy, chatVisible, clearVisitRequest, openConversation]);
   const showVoiceButton =
     VOICE_INPUT_ENABLED &&
     (voiceBusy || (draft.trim().length === 0 && attachment === null && !busy));
@@ -562,7 +596,10 @@ function ChatScreenContent({
 
     try {
       await request(
-        (event) => dispatch({ type: 'stream-event', event }),
+        (event) => {
+          dispatch({ type: 'stream-event', event });
+          if (event.type === 'message_completed' && event.diaryStatus === 'saved') onDiarySaved?.();
+        },
         controller.signal,
       );
     } catch (error) {
@@ -591,11 +628,11 @@ function ChatScreenContent({
     }
   }
 
-  async function sendContent(rawContent: string) {
+  async function sendContent(rawContent: string, isDiscussion = false) {
     let content = rawContent.trim();
     if (content.length === 0 && attachment === null) return;
 
-    const selectedAttachment = attachment;
+    const selectedAttachment = isDiscussion ? null : attachment;
     let uploadedAttachment: ChatAttachment | null = null;
     if (selectedAttachment !== null) {
       setUploadingAttachment(true);
@@ -619,9 +656,19 @@ function ChatScreenContent({
     }
 
     const clientMessageId = randomUUID();
+    const diaryMode = isDiscussion ? 'discuss' : !inVisit && autoDiary && !uploadedAttachment ? 'auto' : 'suggest';
     let targetConversationId: string;
     try {
-      targetConversationId = await ensureConversation();
+      if (isDiscussion && inVisit) {
+        const fresh = await api.startConversation();
+        setConversations(prev => [fresh, ...prev]);
+        setConversationId(fresh.id);
+        setInVisit(false);
+        dispatch({ type: 'history-replaced', messages: [], nextBefore: null });
+        targetConversationId = fresh.id;
+      } else {
+        targetConversationId = await ensureConversation();
+      }
     } catch (error) {
       dispatch({ type: 'history-failed', message: errorMessage(error) });
       return;
@@ -629,8 +676,11 @@ function ChatScreenContent({
     await runChatStream(
       clientMessageId,
       () => {
-        setDraft('');
-        setAttachment(null);
+        if (isDiscussion) closeDiscussion?.();
+        else {
+          setDraft('');
+          setAttachment(null);
+        }
         dispatch({
           type: 'send-started',
           clientMessageId,
@@ -648,6 +698,7 @@ function ChatScreenContent({
           signal,
           liveHeartRate === null ? null : currentLiveHeartRate(liveHeartRate),
           targetConversationId,
+          ...diaryModeArgs(diaryMode),
         ),
     );
     void refreshConversations();
@@ -723,6 +774,22 @@ function ChatScreenContent({
         api.retryMessage(failedAssistantMessageId, onEvent, signal),
     );
   }
+
+  // A manual draft uses a completed user turn, never assistant or proactive text.
+  function diaryReply(index: number) {
+    if (inVisit) return null;
+    const source = state.messages[index];
+    const reply = state.messages[index + 1];
+    if (user.role !== 'patient' || source?.role !== 'user' || source.status !== 'completed' ||
+        !source.content.trim() || source.id.startsWith('local-') ||
+        reply?.role !== 'assistant' || reply.status !== 'completed' ||
+        reply.proactiveReason != null || reply.diaryProposal || reply.diaryEntryId || reply.diaryStatus === 'saved') return null;
+    return reply;
+  }
+
+  const sourceIndex = diarySourceId === null ? -1 : state.messages.findIndex(m => m.id === diarySourceId);
+  const sourceMessage = state.messages[sourceIndex];
+  const sourceReply = sourceMessage && diaryReply(sourceIndex);
 
   function renderMessage(message: ChatMessage, index: number) {
     const assistant = message.role === 'assistant';
@@ -822,6 +889,12 @@ function ChatScreenContent({
                 )}
                 {!assistant || message.status !== 'completed' ? (
                   <View style={styles.messageMeta}>
+                    {diaryReply(index) && (
+                      <Pressable accessibilityRole="button" accessibilityLabel="把这条消息整理成担心日记"
+                        hitSlop={8} onPress={() => { Keyboard.dismiss(); setDiarySourceId(message.id); }}>
+                        <Text style={styles.diaryLink}>记日记</Text>
+                      </Pressable>
+                    )}
                     <Text
                       style={[
                         styles.messageTime,
@@ -856,6 +929,14 @@ function ChatScreenContent({
               </View>
             ) : null}
             {activity === null ? null : <ActivityStatus phase={activity} />}
+            {assistant && message.diaryStatus === 'saved' && (
+              <Pressable accessibilityRole="button" accessibilityLabel="查看自动保存的担心日记"
+                style={styles.diaryNotice} onPress={onOpenDiary}>
+                <Text style={{ color: colors.primaryPressed }}>已自动存入担心日记　查看 ›</Text>
+              </Pressable>
+            )}
+            {assistant && message.diaryStatus === 'unavailable' &&
+              <Text style={[styles.diaryNotice, { color: colors.muted, lineHeight: 21 }]}>这次没能自动整理。可以点原消息旁的“记日记”补记。</Text>}
             {assistant && message.diaryProposal && <ChatDiaryCard key={message.id} api={api}
               proposal={message.diaryProposal}
               onSaved={entryId => dispatch({ type: 'close-diary', id: message.id, entryId })}
@@ -876,6 +957,30 @@ function ChatScreenContent({
       behavior={process.env.EXPO_OS === 'ios' ? 'padding' : 'height'}
       style={styles.screen}
     >
+      {showVisits && <DiaryVisits api={api} close={() => setShowVisits(false)}
+        resume={busy || voiceBusy ? undefined : id => void openConversation(id, true)}
+        onChange={onDiarySaved} />}
+      {discussion && closeDiscussion && <DiaryDiscussion initial={discussion}
+        busy={busy || voiceBusy || !historyReady} onCancel={closeDiscussion}
+        onSend={text => void sendContent(text, true)} />}
+      {sourceReply && <Modal visible presentationStyle="pageSheet"
+        onRequestClose={() => setDiarySourceId(null)}>
+        <SafeAreaView style={styles.screen}>
+          <KeyboardAvoidingView style={styles.screen}
+            behavior={process.env.EXPO_OS === 'ios' ? 'padding' : 'height'}>
+            <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: spacing.md }}>
+              <ChatDiaryCard key={sourceMessage.id} api={api} manualSource={sourceMessage.content}
+                proposal={{ source_message_id: sourceMessage.id, situation: null, thought: null,
+                  feeling: null, actions: [] }}
+                onClose={() => setDiarySourceId(null)}
+                onSaved={entryId => {
+                  setDiarySourceId(null);
+                  dispatch({ type: 'close-diary', id: sourceReply.id, entryId });
+                }} />
+            </ScrollView>
+          </KeyboardAvoidingView>
+        </SafeAreaView>
+      </Modal>}
       <SafeAreaView edges={['top']} style={styles.headerSafeArea}>
         <View style={styles.header}>
           <Pressable
@@ -897,6 +1002,23 @@ function ChatScreenContent({
           <View style={styles.headerPlaceholder} />
         </View>
       </SafeAreaView>
+
+      {inVisit && <View style={{ backgroundColor: colors.primarySoft, paddingHorizontal: 16,
+        flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <Text style={{ color: colors.ink, flex: 1 }}>日记回访 · 回复保留在本次对话</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel="结束回访，换个话题"
+          disabled={busy || voiceBusy} style={{ paddingVertical: 14 }}
+          onPress={() => void startNewConversation()}>
+          <Text style={{ color: colors.primaryPressed, fontWeight: '600' }}>换个话题</Text>
+        </Pressable>
+      </View>}
+      {!!otherCare && <Pressable accessibilityRole="button" accessibilityLabel="查看其他关怀消息"
+        disabled={busy || voiceBusy} style={{ padding: 12 }} onPress={() => void openConversation(otherCare, true)}>
+        <Text style={{ color: colors.primaryPressed }}>你有一条其他关怀消息　查看 ›</Text>
+      </Pressable>}
+      <DiaryInbox api={api} userId={user.id} messageIds={knownMessageIds}
+        disabled={busy || voiceBusy || !historyReady} visible={chatVisible && !discussion && !showMenu && !showCareSettings}
+        open={id => void openConversation(id, true)} />
 
       {/* ===== 传感器导入结果 ===== */}
       {importNotice === null ? null : (
@@ -1273,6 +1395,7 @@ function ChatScreenContent({
           notificationPermission={notifications.permission}
           notificationRegistrationFailed={notifications.registrationFailed}
           notificationError={notifications.registrationError}
+          diaryUserId={user.id}
           notificationRequesting={notifications.requestingPermission}
           onClose={() => setShowCareSettings(false)}
           onDisableBackgroundHealth={healthConnect.disableBackground}
@@ -1362,6 +1485,7 @@ function ChatScreenContent({
       <AppMenu
         conversations={conversationAnchors}
         activeConversationId={conversationId}
+        onVisits={() => setShowVisits(true)}
         onNewChat={() => void startNewConversation()}
         onClose={() => setShowMenu(false)}
         onOpenCare={() => setShowCareSettings(true)}
@@ -1651,6 +1775,8 @@ const styles = StyleSheet.create({
     fontSize: 11.5,
     lineHeight: 17,
   },
+  diaryNotice: { paddingVertical: 12 },
+  diaryLink: { color: '#FFFFFF', fontSize: 12, paddingHorizontal: 6, paddingVertical: 4 },
   userMessageTime: { color: '#D9FFF4' },
   failedStatus: {
     color: colors.danger,

@@ -21,6 +21,7 @@ type Props = {
   onClose: () => void;
   onSafety: () => void;
   onSave: (draft: DiaryDraft) => void;
+  onDiscuss?: (draft: DiaryDraft, question: string) => void;
   saving: boolean;
   error: string;
   history: ReactNode;
@@ -120,7 +121,7 @@ function Memory({ label, text }: { label: string; text: string }) {
   </View>;
 }
 
-export function GuidedReflection({ api, initialCards, note, setNote, onClose, onSafety, onSave, saving, error, history }: Props) {
+export function GuidedReflection({ api, initialCards, note, setNote, onClose, onSafety, onSave, onDiscuss, saving, error, history }: Props) {
   const [step, setStep] = useState(0);
   const [picker, setPicker] = useState<CardField | null>(null);
   const [draft, setDraft] = useState(() => ({
@@ -248,10 +249,11 @@ export function GuidedReflection({ api, initialCards, note, setNote, onClose, on
                 </Pressable>
               </>}
           </View>
-          <Field label="留给自己的一句话（选填）" value={draft.perspective} disabled={saving}
-            placeholder="现在回头看，我想对自己说……" onChange={(text) => change('perspective', text)} />
+          <Field label={question ? '我的回答（选填）' : '留给自己的一句话（选填）'} value={draft.perspective} disabled={saving}
+            placeholder={question ? '当时我希望……' : '现在回头看，我想对自己说……'} onChange={(text) => change('perspective', text)} />
           <Text style={s.hint}>{initialCards ? '确认后，回顾会保存在原来那条日记里。单独的心理卡片保持原样。' :
             '确认后，三步中填写的文字会一起保存到你的账号。'}</Text>
+          {onDiscuss && <Text style={s.hint}>只保存不会发给糖糖。想接着聊，可以先预览、删改，再决定是否发送。</Text>}
         </>}
         {!!error && <Text accessibilityLiveRegion="polite" style={s.hint}>{error}</Text>}
       </>}
@@ -263,6 +265,12 @@ export function GuidedReflection({ api, initialCards, note, setNote, onClose, on
         <Text style={s.primaryText}>{saving ? '正在保存…' : step === 2 ? '确认保存这次回顾' : '下一步'}</Text>
         <DiaryIcon name={step === 2 ? 'check' : 'next'} color={colors.white} />
       </Pressable>}
+      {!picker && step === 2 && onDiscuss && aiStatus !== 'stopped' &&
+        <Pressable accessibilityRole="button" accessibilityLabel="保存并让糖糖回应"
+          disabled={saving || !hasBasics || waiting} style={[s.link, (saving || waiting) && s.disabled]}
+          onPress={() => onDiscuss({ note: note.trim(), reflection }, question)}>
+          <Text style={s.green}>保存并让糖糖回应　›</Text>
+        </Pressable>}
       <Pressable accessibilityRole="button" accessibilityLabel="我现在可能低血糖" disabled={saving}
         onPress={() => { requestId.current++; onSafety(); }} style={s.link}>
         <Text style={s.help}>我现在可能低血糖</Text>

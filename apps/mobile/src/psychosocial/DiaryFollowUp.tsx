@@ -4,6 +4,7 @@ import { Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { errorMessage, type ApiClient } from '../api/client';
 import type { DiaryFollowUp as Appointment } from '../api/fear-diary';
 import { colors } from '../ui/theme';
+import { appointmentInput, readableAppointment } from './appointment-time';
 import { accent } from './DiaryVisuals';
 
 type Props = {
@@ -13,44 +14,43 @@ type Props = {
   onClose?: () => void;
 };
 
-const pad = (value: number) => String(value).padStart(2, '0');
-function localDate(value: Date) {
-  return [value.getFullYear(), pad(value.getMonth() + 1), pad(value.getDate())].join('-')
-    + ' ' + pad(value.getHours()) + ':' + pad(value.getMinutes());
-}
-export function parseLocalAppointment(input: string) {
-  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(input.trim());
-  if (!match) return null;
-  const [, year, month, day, hour, minute] = match.map(Number);
-  const when = new Date(year, month - 1, day, hour, minute);
-  return localDate(when) === input.trim() && when.getTime() > Date.now() ? when : null;
-}
+export { parseLocalAppointment } from './appointment-time';
 
 export function DiaryFollowUp({ api, id, initial, onClose }: Props) {
   const [appointment, setAppointment] = useState(initial);
   const [open, setOpen] = useState(!!onClose);
   const [time, setTime] = useState('');
+  const [reference, setReference] = useState(() => new Date());
+  const preview = appointmentInput(time, reference);
+  function editTime(input: string) {
+    setTime(input); setReference(new Date()); setError('');
+  }
+  const [topic, setTopic] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
   const active = appointment && ['scheduled', 'running'].includes(appointment.status);
   function choose(days: number) {
-    const date = new Date();
-    date.setDate(date.getDate() + days);
-    date.setHours(19, 0, 0, 0);
-    setError(''); setTime(localDate(date));
+    editTime(days === 1 ? '明天晚上7点' : '三天后晚上7点');
   }
   async function update(cancel: boolean) {
     if (lock.current) return;
-    const due = parseLocalAppointment(time);
-    if (!cancel && !due) { setError('请填写有效的未来时间，格式为 YYYY-MM-DD HH:mm。'); return; }
+    const due = preview.when;
+    if (!cancel && !due) { setError(preview.hint); return; }
+    if (!cancel && due && due <= new Date()) {
+      setError('预览时间已过，请重新选择。'); return;
+    }
     lock.current = true; setBusy(true); setError('');
     try {
       if (cancel) {
         await api.cancelDiaryFollowUp(id);
-        setAppointment(null); setOpen(false); setTime('');
+        setAppointment(null); setOpen(false); setTime(''); setTopic('');
       } else if (due) {
-        setAppointment(await api.bookDiaryFollowUp(id, due));
+        const args = [id, due, topic.trim() || undefined] as const;
+        setAppointment(appointment?.visit_id
+          ? await api.bookDiaryFollowUp(...args, appointment.visit_id)
+          : await api.bookDiaryFollowUp(...args));
+        setTopic('');
         setOpen(false);
       }
     } catch (reason) { setError(errorMessage(reason)); }
@@ -64,27 +64,37 @@ export function DiaryFollowUp({ api, id, initial, onClose }: Props) {
   }
   return <View style={s.body}>
     {active && appointment ? <>
-      <Text style={s.label}>已约一次回访 · {localDate(new Date(appointment.due_at))}</Text>
-      <Text style={s.hint}>请在「关怀消息」里查看。免打扰或频率上限可能让回访推迟或取消。</Text>
+      <Text style={s.label}>已约一次回访 · {readableAppointment(new Date(appointment.due_at))}</Text>
+      <Text style={s.hint}>{appointment.topic ? '回访话题　' + appointment.topic : '只发一句邀请，不提日记内容。'}</Text>
+      <Text style={s.hint}>可在「心理 → 回访记录」里查看。免打扰或频率上限可能让回访推迟或取消。</Text>
       <View style={s.row}>
         <Pressable accessibilityRole="button" accessibilityLabel="取消这次回访" disabled={busy}
           style={[s.button, busy && s.dim]} onPress={() => void update(true)}>
           <Text style={s.link}>取消这次回访</Text>
         </Pressable>
         {onClose && button('完成', onClose, true)}</View>
-    </> : appointment ? <>
+    </> : appointment && !open ? <>
       <Text style={s.hint}>{appointment.status === 'completed' ? '已发送回访消息' :
         appointment.status === 'cancelled' ? '这次回访已取消' : '这次回访已结束，未发送消息'}</Text>
+      {button(appointment.status === 'completed' ? '再约一次回访' : '重新预约', () => setOpen(true))}
       {onClose && button('完成', onClose)}
     </> : open ? <>
       <Text style={s.label}>之后还想聊聊这件事吗？</Text>
-      <Text style={s.hint}>只约一次，默认不回访。可改成本地时间，受免打扰和频率上限约束。</Text>
+      <Text style={s.hint}>按手机当地时间预约一次。免打扰和联系次数上限仍然生效。</Text>
       <View style={s.row}>{button('明天 19:00', () => choose(1))}{button('三天后 19:00', () => choose(3))}</View>
       <TextInput accessibilityLabel="自选回访时间" editable={!busy} value={time}
-        placeholder="YYYY-MM-DD HH:mm" placeholderTextColor={colors.muted}
-        onChangeText={(value) => { setError(''); setTime(value); }} style={s.input} />
+        placeholder="例如，明天下午5点" placeholderTextColor={colors.muted}
+        maxLength={48} onChangeText={editTime} style={s.input} />
+      {preview.when ? <Text style={s.preview} accessibilityLiveRegion="polite">
+        预约时间　{readableAppointment(preview.when)}
+      </Text> : !error && <Text style={s.hint}>{preview.hint}</Text>}
+      <Text style={s.label}>回访时想聊什么？（选填）</Text>
+      <TextInput accessibilityLabel="回访话题（选填）" maxLength={80} value={topic}
+        placeholder="例如，和朋友打羽毛球时的担心" editable={!busy}
+        placeholderTextColor={colors.muted} onChangeText={setTopic} style={s.input} />
+      <Text style={s.hint}>留空只发邀请。填写后，糖糖会用这句话生成本次回访，不读取日记正文。话题可能出现在对话里，锁屏不显示。</Text>
       <View style={s.row}>
-        {button('暂时不用', () => { setOpen(false); setError(''); setTime(''); onClose?.(); })}
+        {button('暂时不用', () => { setOpen(false); setError(''); setTime(''); setTopic(''); onClose?.(); })}
         <Pressable accessibilityRole="button" accessibilityLabel="确认预约" disabled={busy}
           style={[s.button, s.solid, busy && s.dim]} onPress={() => void update(false)}>
           <Text style={[s.link, s.white]}>{busy ? '正在预约…' : '确认预约'}</Text>
@@ -97,6 +107,7 @@ export function DiaryFollowUp({ api, id, initial, onClose }: Props) {
 
 const s = StyleSheet.create({
   body: { gap: 8, marginTop: 6 },
+  preview: { fontSize: 15, lineHeight: 23, color: accent, fontWeight: '600', paddingVertical: 4 },
   row: { flexDirection: 'row', gap: 8, flexWrap: 'wrap' },
   label: { fontSize: 15, lineHeight: 22, fontWeight: '600', color: colors.ink },
   hint: { fontSize: 13, lineHeight: 20, color: colors.muted },
