@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -14,16 +14,21 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.database import get_session, lock_user_conversation
+from antang_api.psychosocial.visits import Visit, VisitChange, change_visit, history
 from antang_api.psychosocial.diary_links import remove_linked_cards
 from antang_api.models import (
-    User, Message, MessageRole, MessageStatus, ProactiveCareSettings,
-    ProactiveCareTask, ProactiveCareTaskKind, ProactiveCareTaskStatus,
+    User, Message, MessageRole, MessageStatus,
+    ProactiveCareTask, ProactiveCareTaskStatus,
 )
 from antang_api.schemas.diary_cards import DiaryCards
 from antang_api.psychosocial.graphs import add_node
 from antang_api.behavioral.service import record_behavior
-from antang_api.models.psychosocial import FearDiaryEntry
+from antang_api.models.psychosocial import DiaryVisit, FearDiaryEntry
 from antang_api.patient_access import get_patient_user
+from antang_api.proactive_care.diary_booking import schedule_diary
+from antang_api.proactive_care.diary_reminders import (
+    DiaryInvitation, latest_invitation, reserve_local_reminder,
+)
 
 router = APIRouter(prefix="/api/v1/fear-diary", tags=["fear-diary"])
 Patient = Annotated[User, Depends(get_patient_user)]
@@ -41,9 +46,9 @@ QUESTIONS = {
 }
 Question = Literal["thought", "outcome", "support"]
 REFLECTION_QUESTIONS = {
-    "thought": "如果朋友也有这份担心，你会怎么回应她？",
+    "thought": "如果一位朋友也遇到这件事，你会怎么看待那位朋友？",
     "outcome": "回头看，哪些事已经发生，哪些还无法确定？",
-    "support": "那时如果有人陪在身边，你希望对方怎么帮你？",
+    "support": "那时，身边的人怎么做会让你既安全又自在？",
 }
 
 
@@ -76,15 +81,27 @@ class EntryInput(BaseModel):
         return self
 
 
+Topic = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+
+
 class FollowUp(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     due_at: datetime
     status: ProactiveCareTaskStatus
+    visit_id: UUID | None = None
+    topic: Topic | None = None
 
 
 class Appointment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     due_at: datetime
+    previous_visit: UUID | None = None
+    topic: Topic | None = None
+
+
+def _booking(task: ProactiveCareTask, entry: FearDiaryEntry) -> FollowUp:
+    return FollowUp(due_at=task.due_at, status=task.status, topic=entry.follow_up_topic,
+                    visit_id=task.id if task.status == ProactiveCareTaskStatus.COMPLETED else None)
 
 
 class Entry(EntryInput):
@@ -93,6 +110,8 @@ class Entry(EntryInput):
     created_at: datetime
     chat_cards: DiaryCards | None = None
     has_linked_cards: bool = False
+    visit_count: int = 0
+    marked_replies: list[str] = Field(default_factory=list)
     follow_up: FollowUp | None = None
 
 
@@ -136,6 +155,8 @@ REFLECTION_PROMPT = """
 这是本人主动发起的分步回顾。对原话和 reflection 中的全部文字先判断是否需要暂停。
 对过去的事件，只选一个合适的提问方向：thought 是从朋友的角度回应自己，
 outcome 是区分已知结果和仍不确定的部分，support 是想得到的帮助。
+担心被围观、丢脸或被评价时优先 thought，回避后没有不适不能证明参加活动的结果。
+对没有发生的假设和已知结果混淆时优先 outcome。需要具体支持时用 support。
 不评价患者当时的选择，也不判断血糖是否安全。sentences 返回空数组。"""
 
 
@@ -192,16 +213,53 @@ async def review(body: ReviewInput, request: Request, user: Patient) -> Review:
 
 @router.get("", response_model=list[Entry])
 async def list_entries(user: Patient, session: Session):
+    visits: dict[UUID, list[DiaryVisit]] = {}
+    for record in await session.scalars(select(DiaryVisit).where(
+        DiaryVisit.user_id == user.id
+    ).order_by(DiaryVisit.opening_id.desc())):
+        visits.setdefault(record.entry_id, []).append(record)
+    marks = [UUID(mid) for records in visits.values() for visit in records for mid in visit.marked_ids]
+    excerpts = {m.id: m.content for m in await session.scalars(select(Message).where(
+        Message.user_id == user.id, Message.role == MessageRole.USER, Message.id.in_(marks)
+    ))} if marks else {}
     rows = await session.execute(
         select(FearDiaryEntry, ProactiveCareTask)
         .outerjoin(ProactiveCareTask, (FearDiaryEntry.follow_up_task_id == ProactiveCareTask.id)
                    & (ProactiveCareTask.user_id == user.id))
-        .where(FearDiaryEntry.user_id == user.id)
+        .where(FearDiaryEntry.user_id == user.id, FearDiaryEntry.grouped_visit_id.is_(None))
         .order_by(FearDiaryEntry.created_at.desc(), FearDiaryEntry.id.desc())
     )
     return [Entry.model_validate(entry).model_copy(update={
-        "follow_up": FollowUp.model_validate(task) if task else None
+        "visit_count": len(visits.get(entry.id, [])),
+        "marked_replies": [excerpts[UUID(mid)] for v in visits.get(entry.id, [])
+                           for mid in v.marked_ids if UUID(mid) in excerpts],
+        "follow_up": _booking(task, entry) if task else None
     }) for entry, task in rows]
+
+
+@router.get("/visits", response_model=list[Visit])
+async def list_visits(user: Patient, session: Session, entry_id: UUID | None = None):
+    return await history(session, user.id, entry_id=entry_id)
+
+
+@router.put("/visits/{visit_id}/{message_id}", status_code=204)
+async def update_visit(visit_id: UUID, message_id: UUID, body: VisitChange,
+                       user: Patient, session: Session):
+    await lock_user_conversation(session, user.id)
+    await change_visit(session, user.id, visit_id, message_id, body)
+    return Response(status_code=204)
+
+
+@router.get("/invitation", response_model=DiaryInvitation | None)
+async def invitation(user: Patient, session: Session):
+    return await latest_invitation(session, user.id, datetime.now(timezone.utc))
+
+
+@router.post("/invitation/{message_id}/claim", response_model=bool)
+async def claim_invitation(message_id: UUID, user: Patient, session: Session):
+    granted = await reserve_local_reminder(session, user.id, message_id, datetime.now(timezone.utc))
+    await session.commit()
+    return granted
 
 
 @router.put("/{entry_id}", response_model=Entry)
@@ -284,43 +342,18 @@ async def confirm_cards(source_id: UUID, body: DiaryCards, user: Patient, sessio
 
 async def _entry(session: AsyncSession, user_id: UUID, entry_id: UUID) -> FearDiaryEntry:
     entry = await session.get(FearDiaryEntry, (user_id, entry_id), with_for_update=True)
-    if entry is None:
+    if entry is None or entry.grouped_visit_id is not None:
         raise HTTPException(404, "找不到这条日记")
     return entry
 
 
 @router.put("/{entry_id}/follow-up", response_model=FollowUp)
 async def book_follow_up(entry_id: UUID, body: Appointment, user: Patient, session: Session):
-    """Only an explicit second action schedules contact. Never send diary text to the worker."""
+    """Only the separate, optional topic can be shared for this appointment."""
     entry = await _entry(session, user.id, entry_id)
-    if entry.follow_up_task_id:
-        previous = await session.get(ProactiveCareTask, entry.follow_up_task_id)
-        if previous and previous.user_id == user.id:
-            if previous.status not in (ProactiveCareTaskStatus.SCHEDULED, ProactiveCareTaskStatus.RUNNING):
-                raise HTTPException(409, "这次回访已结束，请刷新日记查看状态。")
-            # A delayed task may have moved. Retrying the same original time
-            # is safe, but a different requested time must not look accepted.
-            if body.due_at != previous.expires_at - timedelta(hours=24):
-                raise HTTPException(409, "这条日记已有预约。请在日记中取消原预约后再选时间。")
-            return previous
-        raise HTTPException(409, "请刷新日记后再试")
-    now = datetime.now(timezone.utc)
-    if body.due_at.utcoffset() is None or body.due_at <= now:
-        raise HTTPException(422, "请选择未来的本地时间")
-    settings = await session.get(ProactiveCareSettings, user.id, with_for_update=True)
-    if settings is None or settings.psychological_contacts_paused:
-        raise HTTPException(409, "主动心理联系已暂停。可在心理页的主动关怀中恢复。")
-    task = ProactiveCareTask(
-        user_id=user.id, kind=ProactiveCareTaskKind.DIARY_FOLLOW_UP,
-        status=ProactiveCareTaskStatus.SCHEDULED, due_at=body.due_at,
-        expires_at=body.due_at + timedelta(hours=24),
-        rule_id="diary_follow_up", rule_version="diary-follow-up-v1",
-    )
-    session.add(task)
-    await session.flush()
-    entry.follow_up_task_id = task.id
+    task = await schedule_diary(session, entry, body.due_at, body.topic, body.previous_visit)
     await session.commit()
-    return task
+    return _booking(task, entry)
 
 
 async def _cancel_pending(session: AsyncSession, entry: FearDiaryEntry) -> None:
@@ -336,6 +369,7 @@ async def _cancel_pending(session: AsyncSession, entry: FearDiaryEntry) -> None:
     # An in-flight worker checks the link again under its task lock before sending.
     if task.status in (ProactiveCareTaskStatus.CANCELLED, ProactiveCareTaskStatus.RUNNING):
         entry.follow_up_task_id = None
+        entry.follow_up_topic = None
 
 
 @router.delete("/{entry_id}/follow-up", status_code=204)

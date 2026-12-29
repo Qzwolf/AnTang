@@ -3,6 +3,7 @@ import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
 import type { ApiClient } from "../api/client";
 import { FearBehaviorSection } from "../fear/FearBehaviorSection";
+import type { DiaryPreference } from "../psychosocial/useDiaryPreference";
 import { FearDiary } from "../psychosocial/FearDiary";
 import { CaseGraphSection } from "../psychosocial/CaseGraphSection";
 import { DualRiskSection } from "../psychosocial/DualRiskSection";
@@ -10,7 +11,7 @@ import { PsychosocialSection } from "../psychosocial/PsychosocialSection";
 import { colors, radii, spacing, typefaces } from "../ui/theme";
 
 type Props = {
-  api: Pick<
+  api: Partial<Pick<ApiClient, "getDiaryVisits" | "changeDiaryVisit">> & Pick<
     ApiClient,
     | "getPsychosocialAssessment"
     | "getPsychosocialInstrument"
@@ -38,6 +39,12 @@ type Props = {
   onOpenRecord?: (measuredAt: string) => void;
   /** 切到「心理」时重建一次，刚在对话里记下的念头要立刻能看到。 */
   visible?: boolean;
+  diaryPreference?: DiaryPreference;
+  discuss?: (text: string) => void;
+  savedRevision?: number;
+  resumeVisit?: (id: string) => void;
+  openDiary?: boolean;
+  onDiaryOpened?: () => void;
 };
 
 /**
@@ -55,6 +62,7 @@ export function MindScreen({
   onOpenChat,
   onOpenRecord,
   visible = true,
+  diaryPreference, discuss, resumeVisit, savedRevision = 0, openDiary, onDiaryOpened,
 }: Props) {
   const [diaryRevision, setDiaryRevision] = useState(0);
   const [cardsRevision, setCardsRevision] = useState(0);
@@ -74,7 +82,8 @@ export function MindScreen({
         </Text>
       </View>
 
-      {visible && <FearDiary api={api} onOpenChat={onOpenChat} revision={diaryRevision}
+      {visible && <FearDiary api={api} resumeVisit={resumeVisit} onOpenChat={onOpenChat} revision={diaryRevision + savedRevision}
+        preference={diaryPreference} discuss={discuss} openDiary={openDiary} onDiaryOpened={onDiaryOpened}
         onCardsRemoved={() => setCardsRevision(n => n + 1)} />}
       <DualRiskSection api={api} onOpenRecord={onOpenRecord} />
 

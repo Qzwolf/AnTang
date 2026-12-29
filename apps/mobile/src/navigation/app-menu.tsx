@@ -20,6 +20,7 @@ type Props = {
   onNewChat?: () => void;
   onClose: () => void;
   onOpenCare?: () => void;
+  onVisits?: () => void;
   onOpenProfile?: () => void;
   onSelectConversation: (conversationId: string) => void;
   username: string;
@@ -52,6 +53,7 @@ export function AppMenu({
   onNewChat,
   onClose,
   onOpenCare,
+  onVisits,
   onOpenProfile,
   onSelectConversation,
   username,
@@ -149,7 +151,14 @@ export function AppMenu({
             })}
           </ScrollView>
 
-          {/* 主动关怀不属于任何一段对话，所以放在列表之外。 */}
+          {onVisits && <Pressable accessibilityLabel="回访历史" accessibilityRole="button"
+            onPress={() => { onClose(); onVisits(); }} style={styles.careRow}>
+            <AppIcon color={colors.primaryPressed} icon={HeartCheckIcon} size={18} />
+            <View style={styles.careCopy}>
+              <Text style={styles.careTitle}>回访历史</Text>
+              <Text style={styles.careHint}>查看担心日记的历次对话</Text>
+            </View>
+          </Pressable>}
           <Pressable
             accessibilityLabel="主动关怀"
             accessibilityRole="button"

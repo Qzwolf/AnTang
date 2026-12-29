@@ -29,10 +29,11 @@ type Props = {
   proposal: ChatDiaryProposal;
   onClose: () => void;
   onSaved: (id: string) => void;
+  manualSource?: string;
 };
 
-export function ChatDiaryCard({ api, proposal, onClose, onSaved }: Props) {
-  const [editing, setEditing] = useState(false);
+export function ChatDiaryCard({ api, proposal, onClose, onSaved, manualSource }: Props) {
+  const [editing, setEditing] = useState(manualSource !== undefined);
   const [form, setForm] = useState<DiaryCards>(proposal);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -70,6 +71,10 @@ export function ChatDiaryCard({ api, proposal, onClose, onSaved }: Props) {
     <View style={s.header}><DiaryIcon name="cards" size={17} color={accent} />
       <Text style={s.kicker}>担心日记  ·  未保存</Text></View>
     <Text style={s.title}>要把这段经历留给自己吗？</Text>
+    {manualSource && editing && <>
+      <Text style={s.hint}>原消息可长按复制。只填想留下的部分，至少写一项念头、感受或行为。</Text>
+      <Text selectable style={s.original}>{manualSource}</Text>
+    </>}
     {editing ? <>
       {fields.map(([key, label]) => <View key={key} style={s.stack}>
         <Text style={s.tag}>{label}</Text>
@@ -113,6 +118,8 @@ export function ChatDiaryCard({ api, proposal, onClose, onSaved }: Props) {
 }
 
 const s = StyleSheet.create({
+  original: { color: colors.ink, fontSize: 15, lineHeight: 23, padding: 12,
+    borderRadius: 12, backgroundColor: '#EFF7F4' },
   card: { padding: 15, backgroundColor: colors.paper, borderRadius: 20, gap: 12,
     borderWidth: 1, borderColor: '#D8E9E3', marginVertical: 6 },
   header: { flexDirection: 'row', gap: 7, alignItems: 'center' },

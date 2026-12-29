@@ -77,18 +77,27 @@ function hasGeneratingAssistant(messages: ChatMessage[]): boolean {
   );
 }
 
+// History intentionally excludes unconfirmed drafts. A refresh of the same
+// turn must not erase the draft or the appointment controls held in memory.
+function preserveDiary(current: ChatMessage[], incoming: ChatMessage[]) {
+  const byId = new Map(current.map(message => [message.id, message]));
+  return incoming.map(message => {
+    const previous = byId.get(message.id);
+    if (message.role !== 'assistant' || message.status !== 'completed') return message;
+    if (previous?.diaryStatus) return { ...message, diaryStatus: previous.diaryStatus };
+    if (previous?.diaryProposal) return { ...message, diaryProposal: previous.diaryProposal };
+    if (previous?.diaryEntryId) return { ...message, diaryEntryId: previous.diaryEntryId };
+    return message;
+  });
+}
+
 function mergeMessages(
   current: ChatMessage[],
   incoming: ChatMessage[],
 ): ChatMessage[] {
   const messages = new Map(current.map((message) => [message.id, message]));
-  for (const message of incoming) {
-    const currentMessage = messages.get(message.id);
-    messages.set(message.id, {
-      ...message,
-      ...(currentMessage?.diaryProposal ? { diaryProposal: currentMessage.diaryProposal } : {}),
-      ...(currentMessage?.diaryEntryId ? { diaryEntryId: currentMessage.diaryEntryId } : {}),
-    });
+  for (const message of preserveDiary(current, incoming)) {
+    messages.set(message.id, message);
   }
   return [...messages.values()].sort((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
@@ -118,14 +127,14 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
     case 'close-diary':
       return { ...state, messages: state.messages.map((message) => message.id === action.id
-        ? { ...message, diaryProposal: undefined, diaryEntryId: action.entryId } : message) };
+        ? { ...message, diaryProposal: undefined, diaryStatus: undefined, diaryEntryId: action.entryId } : message) };
     case 'history-loading':
       return { ...state, historyLoading: true, error: null };
 
     case 'history-replaced':
       return {
         ...state,
-        messages: action.messages,
+        messages: preserveDiary(state.messages, action.messages),
         nextBefore: action.nextBefore,
         historyLoading: false,
         sending: hasGeneratingAssistant(action.messages),
@@ -269,6 +278,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
             status: 'completed',
             sources: event.sources,
             ...(event.diaryProposal ? { diaryProposal: event.diaryProposal } : {}),
+            ...(event.diaryStatus ? { diaryStatus: event.diaryStatus } : {}),
             completedAt: new Date().toISOString(),
           })),
           sending: false,

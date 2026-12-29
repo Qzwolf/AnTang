@@ -393,6 +393,11 @@ class PushDeliveryWorker:
             assert installation.expo_push_token is not None
             assert task is not None
 
+            care_settings = await session.get(
+                ProactiveCareSettings, message.user_id, with_for_update=True,
+            )
+            if care_settings is None:
+                raise RuntimeError("用户缺少主动关怀设置")
             budget_used_at = await session.scalar(
                 select(PushDelivery.created_at)
                 .join(
@@ -418,7 +423,10 @@ class PushDeliveryWorker:
                 .order_by(PushDelivery.created_at.desc())
                 .limit(1)
             )
-            if budget_used_at is not None:
+            if budget_used_at is not None or (
+                care_settings.local_reminder_at is not None
+                and care_settings.local_reminder_at >= claimed_at - INTERRUPTION_BUDGET
+            ):
                 # 24 小时内已经推过一条：这条不再发，消息仍留在对话页里。
                 _end_delivery(
                     delivery,
@@ -428,12 +436,6 @@ class PushDeliveryWorker:
                 await session.commit()
                 return True
 
-            care_settings = await session.get(
-                ProactiveCareSettings,
-                message.user_id,
-            )
-            if care_settings is None:
-                raise RuntimeError("用户缺少主动关怀设置")
             if (delivery.provider_ticket_id is None
                     and task.kind in (ProactiveCareTaskKind.DUAL_RISK_FOLLOW_UP, ProactiveCareTaskKind.BEHAVIOR_SIGNAL)
                     and not care_settings.psychological_signals_enabled):

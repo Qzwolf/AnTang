@@ -59,7 +59,7 @@ def describe_today(moment: datetime) -> str:
     if is_late_night(moment):
         return (
             f"用户本地时间是 {moment.isoformat()}，属于熬夜时段："
-            f"在用户口中「今天」仍然指 {today.isoformat()}（也就是天亮以后），"
-            "「明天」指再往后一天。"
+            f"用户口中的「今天」仍然指 {today.isoformat()}，"
+            f"「明天」指天亮后的 {moment.date().isoformat()}。"
         )
     return f"用户本地时间是 {moment.isoformat()}，用户口中的「今天」是 {today.isoformat()}。"

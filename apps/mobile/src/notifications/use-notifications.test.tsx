@@ -336,6 +336,34 @@ describe('useNotifications', () => {
     act(() => tree!.unmount());
   });
 
+  test.each([false, true])('opens a different notification thread without merging (in visit: %s)', async inVisit => {
+    mockGetLastNotificationResponse.mockReturnValue({ notification } as never);
+    const api = {
+      syncPushInstallation: jest.fn().mockResolvedValue(undefined),
+      getMessageWindow: jest.fn().mockResolvedValue({
+        messages: [proactiveMessage], nextBefore: null, targetConversationId: 'care',
+        diaryConversationId: inVisit ? undefined : 'visit',
+      }),
+      getMessages: jest.fn(),
+      markPushDeliveryOpened: jest.fn().mockResolvedValue(undefined),
+    } as unknown as ApiClient;
+    const onMessages = jest.fn();
+    const onVisit = jest.fn();
+    const onOtherCare = jest.fn();
+    function Probe() {
+      useNotifications({ api, userId: '019b7777-7777-7777-8777-777777777777',
+        conversationId: CONVERSATION_ID, historyReady: true, streamActive: false,
+        onMessages, onVisit, onOtherCare, inVisit, onError: jest.fn() });
+      return null;
+    }
+    let tree: ReturnType<typeof create>;
+    await act(async () => { tree = create(<Probe />); });
+    if (inVisit) expect(onOtherCare).toHaveBeenCalledWith('care', true);
+    else expect(onVisit).toHaveBeenCalledWith('visit');
+    expect(onMessages).not.toHaveBeenCalled();
+    act(() => tree!.unmount());
+  });
+
   test('refreshes latest messages after returning to the foreground and waits for streaming', async () => {
     const api = {
       syncPushInstallation: jest.fn().mockResolvedValue(undefined),
@@ -456,9 +484,8 @@ describe('useNotifications', () => {
           children: 'granted|failed|重新检查系统通知',
         }),
       ).toBeTruthy();
-      expect(onError).toHaveBeenCalledWith(
-        '通知注册超时，请检查网络和 Google Play 服务后重试。',
-      );
+      // A missing FCM connection belongs in care settings, not the chat error banner.
+      expect(onError).not.toHaveBeenCalled();
       expect(mockGetExpoPushTokenAsync).toHaveBeenCalledTimes(1);
       expect(syncPushInstallation).not.toHaveBeenCalled();
     } finally {

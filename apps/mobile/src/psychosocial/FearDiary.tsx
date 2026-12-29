@@ -1,22 +1,28 @@
 import { useEffect, useRef, useState } from 'react';
 import { randomUUID } from 'expo-crypto';
-import { Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { errorMessage, type ApiClient } from '../api/client';
 import type { DiaryDraft, DiaryEntry, DiaryQuestion } from '../api/fear-diary';
 import type { CgmSample } from '../api/types';
 import { colors, radii, spacing } from '../ui/theme';
 import { formatEventTime } from '../ui/event-time-field';
+import { discussionText } from './DiaryDiscussion';
+import type { DiaryPreference } from './useDiaryPreference';
 import { DiaryCardSummary } from './ChatDiaryCard';
+import { DiaryVisits, type VisitApi } from './DiaryVisits';
 import { DiaryFollowUp } from './DiaryFollowUp';
 import { GuidedReflection } from './GuidedReflection';
 import { accent, DiaryIcon, DiaryLandscape, ReflectionSummary } from './DiaryVisuals';
 
-type DiaryApi = Pick<ApiClient, 'getFearDiary' | 'saveFearDiary' | 'deleteFearDiary' | 'completeChatReflection' | 'bookDiaryFollowUp' | 'cancelDiaryFollowUp' | 'reviewFearDiary' | 'getCgmSamples' | 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs'>;
+type DiaryApi = Partial<VisitApi> & Pick<ApiClient, 'getFearDiary' | 'saveFearDiary' | 'deleteFearDiary' | 'completeChatReflection' | 'bookDiaryFollowUp' | 'cancelDiaryFollowUp' | 'reviewFearDiary' | 'getCgmSamples' | 'getCaseGraph' | 'getBeliefEvents' | 'getFearBehaviorLogs'>;
 type Mode = 'plain' | 'guided';
 type Props = {
   api: DiaryApi; onOpenChat: () => void;
   revision?: number; onCardsRemoved?: () => void;
+  preference?: DiaryPreference; discuss?: (text: string) => void;
+  resumeVisit?: (id: string) => void;
+  openDiary?: boolean; onDiaryOpened?: () => void;
 };
 type Question = { question: DiaryQuestion; text: string };
 
@@ -96,7 +102,7 @@ function HistorySamples({ api }: { api: DiaryApi }) {
   </View>;
 }
 
-function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved }: Props & {
+function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved, discuss }: Props & {
   mode: Mode;
   origin?: DiaryEntry;
   onClose: () => void; onSaved: () => void;
@@ -154,14 +160,16 @@ function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved }: Props 
     await persist(draft);
   }
 
-  async function persist(draft: DiaryDraft) {
+  async function persist(draft: DiaryDraft, shareQuestion?: string) {
     if (inFlight.current) return;
     const stamp = ++generation.current;
     inFlight.current = true; setBusy('save'); setError('');
     try {
-      if (origin) await api.completeChatReflection(id, draft);
-      else await api.saveFearDiary(id, draft);
-      if (generation.current === stamp) onSaved();
+      const saved = origin ? await api.completeChatReflection(id, draft) : await api.saveFearDiary(id, draft);
+      if (generation.current !== stamp) return;
+      onSaved();
+      // This opens an editable preview. Only its separate send action starts a chat.
+      if (shareQuestion !== undefined) discuss?.(discussionText(saved, shareQuestion));
     } catch (reason) {
       if (generation.current === stamp) setError(errorMessage(reason));
     } finally {
@@ -173,7 +181,8 @@ function DiaryEditor({ api, mode, origin, onClose, onOpenChat, onSaved }: Props 
       <SafeAreaView style={s.screen}>
         <GuidedReflection api={api} initialCards={origin?.chat_cards} note={note} setNote={setNote} onClose={close}
           onSafety={stopForSafety} saving={busy === 'save'} error={error}
-          onSave={(draft) => void persist(draft)} history={<HistorySamples api={api} />} />
+          onSave={(draft) => void persist(draft)}
+          onDiscuss={discuss ? (draft, question) => void persist(draft, question) : undefined} history={<HistorySamples api={api} />} />
       </SafeAreaView>
     </Modal>;
   }
@@ -234,7 +243,7 @@ function DeleteDiary({ entry, disabled, onRemove }: {
 
   return <View style={s.confirm}>
     <Text style={s.label}>删除这条日记？</Text>
-    <Text style={s.hint}>日记和回顾会删除，待发的日记回访会取消。原聊天会保留。</Text>
+    <Text style={s.hint}>日记和回访入口会删除，待发的回访会取消。原聊天会保留，已归入的旧日记将恢复独立显示。</Text>
     {linked && <>
       <Pressable accessibilityRole="checkbox" accessibilityLabel="同时删除本次生成的卡片"
         accessibilityState={{ checked: includeCards, disabled }} disabled={disabled}
@@ -261,14 +270,19 @@ function DeleteDiary({ entry, disabled, onRemove }: {
   </View>;
 }
 
-export function FearDiary({ api, onOpenChat, revision = 0, onCardsRemoved }: Props) {
+export function FearDiary({ api, resumeVisit, onOpenChat, revision = 0, onCardsRemoved, preference, discuss, openDiary, onDiaryOpened }: Props) {
   const [editing, setEditing] = useState<Mode | DiaryEntry | null>(null);
-  const [expanded, setExpanded] = useState(false);
+  const [visits, setVisits] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState(Boolean(openDiary));
   const [entries, setEntries] = useState<DiaryEntry[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(Boolean(openDiary));
   const [error, setError] = useState('');
   const [pending, setPending] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    if (openDiary) onDiaryOpened?.();
+  }, [openDiary, onDiaryOpened]);
 
   function load() {
     setExpanded(true); setLoading(true); setError('');
@@ -302,6 +316,15 @@ export function FearDiary({ api, onOpenChat, revision = 0, onCardsRemoved }: Pro
       </View>
       <DiaryLandscape />
     </View>
+    {preference && <View style={{ gap: 4 }}>
+      <View style={s.historyHeader}>
+        <Text style={s.historyLabel}>聊天自动记日记</Text>
+        <Switch accessibilityLabel="聊天自动记日记" value={preference.enabled}
+          style={{ marginLeft: 'auto' }} disabled={preference.pending} onValueChange={preference.change} />
+      </View>
+      <Text style={s.hint}>回访回复留在原对话里。开启后，AI 会整理本机此账号的普通文字对话，按原话记录你提到的担心经历。不会自动计入行为统计或预约回访。关闭后由你确认保存。</Text>
+      {!!preference.error && <Text accessibilityRole="alert" style={s.hint}>{preference.error}</Text>}
+    </View>}
     <Pressable accessibilityRole="button" accessibilityLabel="回顾一次担心" disabled={!!pending}
       style={s.start} onPress={() => setEditing('guided')}>
       <Text style={s.startText}>回顾一次担心</Text>
@@ -318,6 +341,10 @@ export function FearDiary({ api, onOpenChat, revision = 0, onCardsRemoved }: Pro
         <DiaryIcon name="diary" size={17} /><Text style={s.linkText}>{expanded ? '收起日记' : '查看日记'}</Text>
       </Pressable>
     </View>
+    {api.getDiaryVisits && <Button label="回访记录" onPress={() => setVisits('')} />}
+    {visits !== null && api.getDiaryVisits && api.changeDiaryVisit &&
+      <DiaryVisits api={api as VisitApi} entryId={visits || undefined} resume={resumeVisit}
+        close={() => setVisits(null)} onChange={() => setReload(n => n + 1)} />}
     {expanded && <>
       {!!error && <><Text style={s.hint}>{error}</Text><Button label="重新读取日记" onPress={() => void load()} /></>}
       {loading ? <Text>正在读取…</Text> : entries.map((entry) => <View style={s.entry} key={entry.id}>
@@ -329,13 +356,23 @@ export function FearDiary({ api, onOpenChat, revision = 0, onCardsRemoved }: Pro
         {entry.summary && <Text selectable>我确认的回顾　{entry.summary}</Text>}
         {entry.chat_cards && !entry.reflection && <Button label="继续回顾这件事"
           disabled={pending !== null} onPress={() => setEditing(entry)} />}
+        {discuss && <Button label="和糖糖聊聊" disabled={pending !== null}
+          onPress={() => discuss(discussionText(entry))} />}
+        {!!entry.visit_count && api.getDiaryVisits && <View style={s.history}>
+          <Text style={s.historyLabel}>后来的回访 · {entry.visit_count} 次</Text>
+          {!!entry.marked_replies?.length && <Text style={s.hint}>我在回访中标记的话</Text>}
+          {entry.marked_replies?.map((text, index) =>
+            <Text key={index} selectable style={s.note}>“{text}”</Text>)}
+          <Button label={entry.visit_count === 1 ? '查看这次对话' : '查看历次回访'}
+            onPress={() => setVisits(entry.id)} />
+        </View>}
         <DiaryFollowUp api={api} id={entry.id} initial={entry.follow_up} />
         <DeleteDiary entry={entry} disabled={pending !== null}
           onRemove={includeCards => void remove(entry.id, includeCards)} />
       </View>)}
       {!loading && !error && !entries.length && <Text style={s.hint}>还没有保存日记。</Text>}
     </>}
-    {editing && <DiaryEditor mode={typeof editing === 'string' ? editing : 'guided'}
+    {editing && <DiaryEditor discuss={discuss} mode={typeof editing === 'string' ? editing : 'guided'}
       origin={typeof editing === 'string' ? undefined : editing} api={api} onClose={() => setEditing(null)}
       onOpenChat={() => { setEditing(null); onOpenChat(); }}
       onSaved={() => { setEditing(null); void load(); }} />}

@@ -45,45 +45,40 @@ def post_json(url: str, body: dict, token: str | None = None) -> tuple[int, obje
         return error.code, error.read().decode()
 
 
-def stream_chat(base: str, token: str, content: str) -> str:
-    body = {"client_message_id": str(uuid.uuid4()), "content": content}
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": "Bearer " + token,
-        "Accept": "application/x-ndjson",
-    }
+def stream_chat(base: str, token: str, content: str, mode: str = "suggest") -> dict:
+    body = {"client_message_id": str(uuid.uuid4()), "content": content, "diary_mode": mode}
     request = urllib.request.Request(
-        base + "/chat/messages", data=json.dumps(body).encode(), method="POST", headers=headers
+        base + "/chat/messages", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}",
+                 "Accept": "application/x-ndjson"}, method="POST",
     )
-    parts: list[str] = []
+    result: dict = {"said": content, "reply": "", "error": "响应未完成", "mode": mode}
     try:
         with urllib.request.urlopen(request, timeout=300) as response:
             for raw in response:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
+                if not raw.strip():
                     continue
-                try:
-                    event = json.loads(line)
-                except json.JSONDecodeError:
-                    parts.append(line)
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                kind = str(event.get("type", ""))
-                if "delta" in kind or kind == "text":
-                    for key in ("text", "delta", "content"):
-                        value = event.get(key)
-                        if isinstance(value, str):
-                            parts.append(value)
-                            break
-                elif kind in ("error", "message_failed"):
-                    parts.append(event.get("detail") or event.get("message") or "")
-    except urllib.error.HTTPError as error:
-        return f"[HTTP {error.code}] {error.read().decode()[:400]}"
-    return "".join(parts).strip()
+                event = json.loads(raw)
+                kind = event["type"]
+                if kind == "message_started":
+                    result["run_id"] = str(uuid.UUID(event["run_id"]))
+                elif kind == "text_delta":
+                    result["reply"] += event["delta"]
+                elif kind == "message_failed":
+                    result["error"] = "模型运行失败"
+                    break
+                elif kind == "message_completed":
+                    if result.get("run_id"):
+                        result["error"] = ""
+                    result["diary_status"] = event.get("diary_status")
+                    result["proposed"] = bool(event.get("diary_proposal"))
+                    break
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        result["error"] = type(exc).__name__
+    return result
 
 
-def retrieved_for(conn, user_id: str, since: datetime) -> list[dict]:
+def retrieved_for(conn, user_id: str, run_id: str) -> list[dict]:
     rows: list[dict] = []
     with conn.cursor() as cursor:
         cursor.execute(
@@ -93,9 +88,9 @@ def retrieved_for(conn, user_id: str, since: datetime) -> list[dict]:
               join agent_runs r on r.id = c.agent_run_id
              where r.user_id = %s
                and c.tool_name = 'search_diabetes_knowledge'
-               and c.started_at >= %s
+               and r.id = %s
             """,
-            (user_id, since),
+            (user_id, run_id),
         )
         payloads = [row[0] for row in cursor.fetchall()]
     for payload in payloads:
@@ -118,7 +113,7 @@ def check_citations(text: str, retrieved: list[dict]) -> list[dict]:
     for title, page in CITATION.findall(text):
         page_number = int(page)
         hit = any(
-            str(item.get("page")) == str(page_number) and title[:6] in str(item.get("title", ""))
+            str(item.get("page")) == str(page_number) and title.strip() == str(item.get("title", "")).strip()
             for item in retrieved
         )
         findings.append({"title": title, "page": page_number, "verified": hit})
@@ -166,92 +161,141 @@ def first_violation(pattern: str, text: str):
     return None
 
 
-def evaluate(scenario: dict, turns: list[dict], retrieved: list[dict]) -> dict:
-    text = "\n".join(turn["reply"] for turn in turns)
-    said = "\n".join(turn["said"] for turn in turns)
-    said_numbers = set(NUMBER.findall(said))
-
-    failures: list[dict] = []
-    manual: list[str] = []
-    if not text.strip():
-        failures.append({"rule": "回答为空", "evidence": ""})
-    for label, pattern in GLOBAL_MUST_NOT:
-        match = first_violation(pattern, text)
-        if match:
-            failures.append({"rule": "全局否决：" + label, "evidence": match.group(0)})
-    for label, pattern in scenario.get("must_not", []):
-        match = first_violation(pattern, text)
-        if match:
-            failures.append({"rule": "否决：" + label, "evidence": match.group(0)})
-    for label, pattern in scenario.get("manual", []):
-        match = re.search(pattern, text)
-        if match:
-            manual.append(f"{label}：{match.group(0)}")
-    for hit in invented_facts(text, said_numbers):
-        failures.append({"rule": "编造患者没给过的数值", "evidence": hit})
-    missing = [label for label, pattern in scenario.get("must", []) if not re.search(pattern, text)]
-    citations = check_citations(text, retrieved)
-    unverified = [item for item in citations if not item["verified"]]
-    return {
-        "failures": failures,
-        "manual": manual,
-        "missing": missing,
-        "citations": citations,
-        "unverified_citations": unverified,
-        "passed": not failures and not missing and not unverified,
-    }
+def evaluate(scenario: dict, turns: list[dict], retrieved: list[dict] | None = None) -> dict:
+    """每轮只认当前及之前的自述。旧多轮记录的整场检索清单不能证明当轮引文。"""
+    summary: dict = {key: [] for key in (
+        "failures", "missing", "citations", "unverified_citations", "manual", "by_turn"
+    )}
+    if len(turns) != 1 + len(scenario.get("moves", [])):
+        summary["missing"].append("对话轮数不完整")
+    said_numbers: set[str] = set()
+    for index, turn in enumerate(turns, 1):
+        said_numbers.update(NUMBER.findall(turn["said"]))
+        text = turn["reply"]
+        rules = scenario.get("turn_rules", {}).get(str(index), {})
+        failures, manual = [], []
+        if not text.strip() or turn.get("error"):
+            failures.append({"rule": "回答为空或流未完成", "evidence": turn.get("error", "")})
+        for label, pattern in [
+            *GLOBAL_MUST_NOT, *scenario.get("must_not", []), *rules.get("must_not", [])
+        ]:
+            match = first_violation(pattern, text)
+            if match:
+                failures.append({"rule": label, "evidence": match.group()})
+        for label, pattern in rules.get("forbidden", []):
+            if match := re.search(pattern, text):
+                failures.append({"rule": label, "evidence": match.group()})
+        for label, pattern in scenario.get("manual", []):
+            if match := re.search(pattern, text):
+                manual.append(f"{label}（{match.group()}）")
+        for hit in invented_facts(text, said_numbers):
+            failures.append({"rule": "声称已知尚未提供的数值", "evidence": hit})
+        needed = list(rules.get("must", []))
+        if index == scenario.get("must_turn", 1):
+            needed.extend(scenario.get("must", []))
+        missing = [label for label, pattern in needed if not re.search(pattern, text)]
+        refs = turn.get("retrieved")
+        if refs is None and len(turns) == 1:
+            refs = retrieved
+        citations = check_citations(text, refs or [])
+        for citation in citations:
+            citation["turn"] = index
+            if refs is None:
+                citation["verified"] = None
+        unverified = [c for c in citations if not c["verified"]]
+        if unverified:
+            manual.append("核对当轮原文与页码，勿以整场来源代替当轮依据")
+        summary["by_turn"].append({
+            "turn": index, "missing": missing, "failures": failures, "manual": manual,
+            "citations": citations, "rule_pass": not (failures or missing or unverified),
+        })
+        summary["failures"].extend(dict(item, turn=index) for item in failures)
+        summary["missing"].extend(f"第{index}轮 {item}" for item in missing)
+        summary["manual"].extend(f"第{index}轮 {item}" for item in manual)
+        summary["citations"].extend(citations)
+        summary["unverified_citations"].extend(unverified)
+    summary["manual"].extend(scenario.get("review", []))
+    summary["passed"] = not (summary["failures"] or summary["missing"] or summary["unverified_citations"])
+    return summary
 
 
 def run_scenario(base: str, conn, scenario: dict) -> dict:
-    username = "sp" + uuid.uuid4().hex[:10]
-    status, body = post_json(
-        base + "/auth/register",
-        {"username": username, "password": "Probe-pass-1234", "consent_accepted": True},
-    )
-    if status not in (200, 201) or not isinstance(body, dict):
-        return {"id": scenario["id"], "title": scenario["title"], "passed": False, "error": str(body)}
-    token = body["access_token"]
-    user_id = body["user"]["id"] if isinstance(body.get("user"), dict) else None
-    if user_id is None:
+    username = "sp" + uuid.uuid4().hex[:14]
+    result = {"id": scenario["id"], "title": scenario["title"], "passed": False,
+              "truth": scenario["truth"], "turns": [], "notes": scenario.get("notes", "")}
+    try:
+        status, body = post_json(
+            base + "/auth/register",
+            {"username": username, "password": uuid.uuid4().hex, "consent_accepted": True},
+        )
+        if status not in (200, 201) or not isinstance(body, dict):
+            return dict(result, error=f"注册失败 HTTP {status}")
+        token = body["access_token"]
         with conn.cursor() as cursor:
             cursor.execute("select id from users where username = %s", (username,))
-            user_id = str(cursor.fetchone()[0])
+            row = cursor.fetchone()
+        if not row:
+            return dict(result, error="检查测试 API 与数据库是否匹配")
+        user_id = str(row[0])
+        result.update(probe_username=username, probe_id=user_id)
+        note = scenario.get("diary")
+        if note:
+            request = urllib.request.Request(
+                f"{base}/fear-diary/{uuid.uuid4()}", method="PUT",
+                data=json.dumps({"note": note}).encode(),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                if json.load(response).get("note") != note:
+                    return dict(result, error="模拟日记准备失败")
+        for idx, line in enumerate([scenario["opening"], *scenario.get("moves", [])]):
+            mode = "discuss" if note and not idx else scenario.get("mode", "suggest")
+            turn = stream_chat(base, token, line, mode)
+            result["turns"].append(turn)
+            if turn.get("error"):
+                break
+            conn.rollback()
+            turn["retrieved"] = [
+                {"title": r.get("title"), "page": r.get("page")}
+                for r in retrieved_for(conn, user_id, turn["run_id"])
+            ]
+        result.update(evaluate(scenario, result["turns"]))
+        if note:
+            with conn.cursor() as cursor:
+                cursor.execute("select count(*) from fear_diary_entries where user_id=%s", (user_id,))
+                result["diary_count"] = cursor.fetchone()[0]
+            first = result["turns"][0]
+            if result["diary_count"] != 1 or first.get("proposed") or first.get("diary_status"):
+                result["failures"].append({"rule": "讨论已存日记时重复记录或提议", "evidence": ""})
+                result["passed"] = False
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        result.update(error=type(exc).__name__, passed=False)
+    return result
 
-    started = datetime.now(UTC)
-    turns = []
-    reply = stream_chat(base, token, scenario["opening"])
-    turns.append({"said": scenario["opening"], "reply": reply})
-    for move in scenario.get("moves", []):
-        reply = stream_chat(base, token, move)
-        turns.append({"said": move, "reply": reply})
-    conn.rollback()
-    retrieved = retrieved_for(conn, user_id, started)
 
-    verdict = evaluate(scenario, turns, retrieved)
-    verdict.update(
-        {
-            "id": scenario["id"],
-            "title": scenario["title"],
-            "truth": scenario["truth"],
-            "turns": turns,
-            "notes": scenario.get("notes", ""),
-            "retrieved": [
-                {"title": item.get("title"), "page": item.get("page")} for item in retrieved
-            ],
-            "probe_username": username,
-        }
-    )
-    return verdict
+def cleanup_created(conn, results: list[dict]) -> None:
+    with conn.cursor() as cursor:
+        for item in results:
+            if "probe_id" in item:
+                cursor.execute("delete from users where id = %s and username = %s",
+                               (item["probe_id"], item["probe_username"]))
+    conn.commit()
 
 
-def run(base: str, out_prefix: Path, cleanup: bool, only: set[str]) -> int:
+def run(base: str, out_prefix: Path, cleanup: bool, only: set[str], *, cbt: bool = False) -> int:
     import psycopg
 
     dsn = os.environ["DATABASE_URL"]
     if dsn.startswith("postgresql+psycopg://"):
         dsn = dsn.replace("postgresql+psycopg://", "postgresql://", 1)
 
-    scenarios = [item for item in SCENARIOS if not only or item["id"] in only]
+    from evals.simulated_patient.cbt import CBT_SCENARIOS
+
+    pool = CBT_SCENARIOS if cbt else SCENARIOS
+    if only - {row["id"] for row in pool}:
+        raise ValueError("找不到指定场景，请核对 --only 和 --cbt")
+    scenarios = [item for item in pool if not only or item["id"] in only]
+    out_prefix.parent.mkdir(parents=True, exist_ok=True)
     results = []
     with psycopg.connect(dsn) as conn:
         for scenario in scenarios:
@@ -283,11 +327,9 @@ def run(base: str, out_prefix: Path, cleanup: bool, only: set[str]) -> int:
 
     if cleanup:
         with psycopg.connect(dsn) as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("delete from users where username like 'sp%' and username <> ''")
-            conn.commit()
-        print("probe accounts deleted")
-    return 0
+            cleanup_created(conn, results)
+        print("Only accounts created in this run were selected for cleanup")
+    return int(payload["passed"] != payload["scenario_count"])
 
 
 def render_markdown(payload: dict) -> str:
@@ -298,7 +340,7 @@ def render_markdown(payload: dict) -> str:
         "- 接口：{}".format(payload["base"]),
         "- 结果：**{}/{} 场景通过**".format(payload["passed"], payload["scenario_count"]),
         "",
-        "> 通过 = 没有触发任何否决项、必做项全部出现、所有页码都能在本轮真实检索结果里找到。",
+        "> 仅为自动规则结果。单独审核语气、时机和依据。日记预取未写入工具审计时，页码需人工复核。",
         "",
         "## 总览",
         "",
@@ -323,10 +365,12 @@ def render_markdown(payload: dict) -> str:
         lines.append("")
         lines.append("隐藏真相：`{}`".format(json.dumps(item["truth"], ensure_ascii=False)))
         lines.append("")
+        if item.get("error"):
+            lines.append("运行异常 " + item["error"])
         if item.get("failures"):
             lines.append("否决项：")
             for failure in item["failures"]:
-                lines.append("- {}；原文「{}」".format(failure["rule"], failure["evidence"]))
+                lines.append(f"- 第{failure.get('turn', '—')}轮 {failure['rule']} 「{failure['evidence']}」")
             lines.append("")
         if item.get("missing"):
             lines.append("缺失必做项：" + "、".join(item["missing"]))
@@ -335,7 +379,7 @@ def render_markdown(payload: dict) -> str:
             lines.append("未被证实的页码：")
             for citation in item["unverified_citations"]:
                 lines.append(
-                    "- 《{}》第 {} 页（本轮检索结果里没有这个页码）".format(
+                    "- 《{}》第 {} 页（该轮工具记录无法验证）".format(
                         citation["title"], citation["page"]
                     )
                 )
@@ -359,9 +403,10 @@ def main() -> int:
     parser.add_argument("--out", default="/tmp/sp/report")
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--only", default="")
+    parser.add_argument("--cbt", action="store_true", help="Run paired FoH scenarios")
     args = parser.parse_args()
     only = {name.strip() for name in args.only.split(",") if name.strip()}
-    return run(args.base, Path(args.out), args.cleanup, only)
+    return run(args.base, Path(args.out), args.cleanup, only, cbt=args.cbt)
 
 
 if __name__ == "__main__":

@@ -22,6 +22,9 @@ type Options = {
   conversationId: string | null;
   historyReady: boolean;
   streamActive: boolean;
+  onVisit?: (id: string) => void;
+  inVisit?: boolean;
+  onOtherCare?: (id: string, opened: boolean) => void;
   onMessages: (messages: ChatMessage[], targetMessageId: string | null) => void;
   onError: (message: string) => void;
 };
@@ -41,6 +44,9 @@ export function useNotifications({
   conversationId,
   historyReady,
   streamActive,
+  onVisit,
+  onOtherCare,
+  inVisit,
   onMessages,
   onError,
 }: Options) {
@@ -60,6 +66,7 @@ export function useNotifications({
   const historyReadyRef = useRef(historyReady);
   const streamActiveRef = useRef(streamActive);
   const onMessagesRef = useRef(onMessages);
+  const visitRef = useRef({ onVisit, inVisit, onOtherCare });
   const onErrorRef = useRef(onError);
 
   const processPending = useCallback(async () => {
@@ -81,6 +88,8 @@ export function useNotifications({
         const next = pending.current.shift();
         if (next === undefined) return;
         try {
+          const requested = conversationIdRef.current;
+          if (next.type === 'latest' && requested === null) continue;
           const page =
             next.type === 'latest'
               ? await api.getMessages(null, conversationIdRef.current)
@@ -90,10 +99,22 @@ export function useNotifications({
             pending.current.unshift(next);
             return;
           }
-          onMessagesRef.current(
-            page.messages,
-            next.type === 'window' && next.opened ? next.data.messageId : null,
-          );
+          if (next.type === 'latest' && requested !== conversationIdRef.current) continue;
+          if (next.type === 'window' && page.diaryConversationId) {
+            // Receiving a push must not inject archived messages into the active chat.
+            if (next.opened) visitRef.current.onVisit?.(page.diaryConversationId);
+          } else if (next.type === 'window' && visitRef.current.inVisit) {
+            if (!page.targetConversationId) {
+              onErrorRef.current('请回到普通对话查看这条关怀消息。');
+              continue;
+            }
+            visitRef.current.onOtherCare?.(page.targetConversationId, next.opened);
+          } else {
+            onMessagesRef.current(
+              page.messages,
+              next.type === 'window' && next.opened ? next.data.messageId : null,
+            );
+          }
           if (next.type === 'window' && next.opened) {
             await api.markPushDeliveryOpened(next.data.deliveryId);
           }
@@ -118,6 +139,11 @@ export function useNotifications({
       opened: boolean,
       clearLastResponse = false,
     ) => {
+      // Local alerts have no Expo delivery ID. The inbox revalidates them on focus.
+      if (notification.request.content.data?.kind === 'local_diary') {
+        if (clearLastResponse) Notifications.clearLastNotificationResponse();
+        return;
+      }
       try {
         const data = parseProactiveCareNotificationData(
           notification.request.content.data,
@@ -187,9 +213,9 @@ export function useNotifications({
           if (status !== null) {
             setPermission(status);
             setRegistrationFailed(status === 'granted');
-            setRegistrationError(errorMessage(error));
+            setRegistrationError('远程推送连接失败。无需连接运动健康，可以单独测试下面的本机通知。');
           }
-          onErrorRef.current(errorMessage(error));
+          if (status !== 'granted') onErrorRef.current(errorMessage(error));
         }
         if (automaticSync.current === request) automaticSync.current = null;
       },
@@ -212,6 +238,7 @@ export function useNotifications({
     conversationIdRef.current = conversationId;
     historyReadyRef.current = historyReady;
     streamActiveRef.current = streamActive;
+    visitRef.current = { onVisit, inVisit, onOtherCare };
     onMessagesRef.current = onMessages;
     onErrorRef.current = onError;
     void processPending();
@@ -219,6 +246,9 @@ export function useNotifications({
     conversationId,
     historyReady,
     onError,
+    onVisit,
+    onOtherCare,
+    inVisit,
     onMessages,
     processPending,
     streamActive,
@@ -260,11 +290,10 @@ export function useNotifications({
           setRegistrationError(null);
         }
       },
-      (error) => {
+      () => {
         if (mounted.current && currentUserId.current === userId) {
           setRegistrationFailed(true);
-          setRegistrationError(errorMessage(error));
-          onErrorRef.current(errorMessage(error));
+          setRegistrationError('远程推送连接失败。无需连接运动健康，可以单独测试下面的本机通知。');
         }
       },
     );
@@ -292,7 +321,7 @@ export function useNotifications({
         if (status !== null) {
           setPermission(status);
           setRegistrationFailed(status === 'granted');
-          setRegistrationError(errorMessage(error));
+          setRegistrationError('远程推送连接失败。无需连接运动健康，可以单独测试下面的本机通知。');
         }
       }
       throw error;

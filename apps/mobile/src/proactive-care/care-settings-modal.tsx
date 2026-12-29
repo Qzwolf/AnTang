@@ -18,6 +18,7 @@ import type {
   ProactiveCareSettings,
   RoutineCareCadence,
 } from '../api/types';
+import { DiaryLocalSettings } from '../notifications/DiaryLocalSettings';
 import type { PushPermission } from '../notifications/notifications';
 import type { BackgroundHealthSyncStatus } from '../health-connect/background-health-sync';
 import { AppIcon } from '../ui/icon';
@@ -31,8 +32,8 @@ type Props = {
   backgroundHealthStatus: BackgroundHealthSyncStatus | 'checking';
   notificationPermission: PushPermission | null;
   notificationRegistrationFailed: boolean;
-  /** 连不上推送时把具体原因写出来，否则患者只看到「暂未连接」没法自救。 */
   notificationError?: string | null;
+  diaryUserId?: string;
   notificationRequesting: boolean;
   onClose: () => void;
   onDisableBackgroundHealth: () => Promise<void>;
@@ -115,7 +116,8 @@ export function CareSettingsModal({
   backgroundHealthStatus,
   notificationPermission,
   notificationRegistrationFailed,
-  notificationError = null,
+  notificationError,
+  diaryUserId,
   notificationRequesting,
   onClose,
   onDisableBackgroundHealth,
@@ -194,8 +196,8 @@ export function CareSettingsModal({
     setError(null);
     try {
       await onRequestNotificationPermission();
-    } catch (reason) {
-      setError(errorMessage(reason));
+    } catch {
+      setError('远程推送未连接，请检查网络和手机的推送服务。本机通知可单独使用。');
     }
   }
 
@@ -657,16 +659,15 @@ export function CareSettingsModal({
                   <Text selectable style={styles.notificationStatus}>
                     {notificationRegistrationFailed &&
                     notificationPermission === 'granted'
-                      ? '系统通知已开启，但推送暂未连接'
+                      ? '系统已授权，远程推送未连接'
                       : notificationPermission === null
                         ? '正在读取系统通知状态…'
                         : permissionLabels[notificationPermission]}
                   </Text>
                   {notificationRegistrationFailed && notificationError ? (
-                    <Text selectable style={styles.description}>
-                      {notificationError}
-                    </Text>
+                    <Text selectable style={styles.description}>{notificationError}</Text>
                   ) : null}
+                  {diaryUserId && <DiaryLocalSettings userId={diaryUserId} />}
                   {notificationPermission === 'granted' &&
                   !notificationRegistrationFailed &&
                   !notificationRequesting ? null : (

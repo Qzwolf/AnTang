@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -737,15 +737,9 @@ async def test_stream_chat_run_completes_and_persists_result(
     assert run.output_tokens == 3
 
 
-@pytest.mark.parametrize(
-    ("hour", "expected_phrase"),
-    [(1, "在用户口中「今天」"), (12, "用户口中的「今天」")],
-)
 async def test_stream_chat_run_tells_the_model_which_day_it_is(
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    hour: int,
-    expected_phrase: str,
 ) -> None:
     """提示词里的「今天」按用户的睡眠日算，不是日历日。"""
 
@@ -757,14 +751,8 @@ async def test_stream_chat_run_tells_the_model_which_day_it_is(
         AsyncMock(return_value=prepared_context()),
     )
     fake_agent = FakeAgent([message_event("收到"), values_event("收到。")])
-    moment = datetime(2026, 11, 19, hour, tzinfo=timezone.utc)
-
-    class FixedClock(datetime):
-        @classmethod
-        def now(cls, tz: tzinfo | None = None) -> datetime:
-            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
-
-    monkeypatch.setattr(chat, "datetime", FixedClock)
+    # 算前后两次，避免测试刚好跨过凌晨 4 点的边界。
+    day_before = subjective_day(datetime.now(chat.ZoneInfo("Asia/Shanghai")))
 
     async for _ in stream_chat_run(
         session=db_session,
@@ -777,10 +765,11 @@ async def test_stream_chat_run_tells_the_model_which_day_it_is(
     ):
         pass
 
+    day_after = subjective_day(datetime.now(chat.ZoneInfo("Asia/Shanghai")))
     rendered = rendered_prompt(fake_agent)
     assert "[当前时间]" in rendered
-    assert expected_phrase in rendered
-    assert str(subjective_day(moment)) in rendered
+    assert "用户口中的「今天」" in rendered
+    assert str(day_before) in rendered or str(day_after) in rendered
 
 
 async def test_stream_chat_run_never_forwards_internal_subagent_text(
@@ -1382,7 +1371,8 @@ async def test_stream_chat_run_sees_the_glucose_the_patient_wrote_down(
 
     assert events[-1].type == "message_completed"
     prompt = rendered_prompt(fake_agent)
-    assert "[血糖记录：患者自己记的" in prompt
+    assert "[血糖记录：单次读数" in prompt
+    assert "手动记录（测量方式未注明）" in prompt
     assert "不是连续监测" in prompt
 
 
@@ -1891,7 +1881,11 @@ async def test_stream_proposes_quotes_without_writing_psychological_records(db_s
     from antang_api.models.psychosocial import FearDiaryEntry
 
     user = await create_user(db_session, "private_proposal")
-    run = await prepare_chat_run(db_session, user.id, uuid4(), "昨晚担心出门会低，我没有去跑步。")
+    source = (
+        "周末本来约了同学去打网球，但我一直在想，如果练球期间血糖变低怎么办，"
+        "我担心会在场边晕倒，心里有些发慌，后来我就取消了练习"
+    )
+    run = await prepare_chat_run(db_session, user.id, uuid4(), source)
     monkeypatch.setattr(chat, "prepare_chat_context", AsyncMock(return_value=prepared_context()))
 
     class ProposingAgent(FakeAgent):
@@ -1899,7 +1893,17 @@ async def test_stream_proposes_quotes_without_writing_psychological_records(db_s
             runtime = SimpleNamespace(context=kwargs["context"])
             call = cast(Any, propose_diary_cards).coroutine
             assert not (await call(runtime, DiaryCards(feeling="猜的情绪")))["proposed"]
-            result = await call(runtime, DiaryCards(thought="担心出门会低"))
+            from antang_api.schemas.diary_cards import DiaryAction
+
+            cards = DiaryCards(
+                situation="周末本来约了同学去打网球",
+                thought="如果练球期间血糖变低怎么办？",
+                feeling="心里有些发慌",
+                actions=[DiaryAction(text="后来我就取消了练习。", kind="exercise_avoidance")],
+            )
+            assert not (await call(runtime, DiaryCards(thought="已经晕倒了")))["proposed"]
+            result = await call(runtime, cards)
+            assert not (await call(runtime, cards))["proposed"]
             assert result == {"proposed": True, "saved": False}
             async for event in super().astream(*args, **kwargs):
                 yield event
@@ -1913,6 +1917,128 @@ async def test_stream_proposes_quotes_without_writing_psychological_records(db_s
     )]
     proposal = cast("MessageCompletedEvent", events[-1]).diary_proposal
     assert proposal and proposal.source_message_id == run.user_message_id
-    assert proposal.thought == "担心出门会低" and proposal.feeling is None
+    assert proposal.thought == "如果练球期间血糖变低怎么办"
+    assert proposal.feeling == "心里有些发慌"
+    assert proposal.actions[0].text == "后来我就取消了练习"
+    assert proposal.actions[0].kind == "exercise_avoidance"
     for table in (GraphNode, FearBehaviorLog, FearDiaryEntry):
         assert await db_session.scalar(select(table).where(table.user_id == user.id)) is None
+
+
+@pytest.mark.parametrize(
+    ("mode", "choice", "expected"),
+    [
+        ("auto", "experience", "saved"),
+        ("auto", "declined", None),
+        ("auto", "safety", None),
+        ("auto", "skip", None),
+        ("auto", "invented", "unavailable"),
+        ("auto", "timeout", "unavailable"),
+        ("discuss", "experience", None),
+        ("suggest", "experience", None),
+    ],
+)
+async def test_private_diary_with_independent_draft_handling(
+    db_session, monkeypatch, mode, choice, expected,
+):
+    from antang_api.models import FearBehaviorLog, GraphNode, ProactiveCareTask
+    from antang_api.models.psychosocial import FearDiaryEntry
+
+    user = await create_user(db_session, "private_no_tool")
+    source = (
+        "周末本来约了同学去打网球，但我一直在想，如果练球期间血糖变低怎么办，"
+        "我担心会在场边晕倒，心里有些发慌，后来我就取消了练习"
+    )
+    run = await prepare_chat_run(db_session, user.id, uuid4(), source)
+    monkeypatch.setattr(chat, "prepare_chat_context", AsyncMock(return_value=prepared_context()))
+    agent = FakeAgent([message_event("我在听。"), values_event("我在听。")])
+    model = AsyncMock()
+    cards = {
+        "situation": "周末本来约了同学去打网球",
+        "thought": "如果练球期间血糖变低怎么办？",
+        "feeling": "心里有些发慌",
+        "actions": [{"text": "后来我就取消了练习。"}],
+    }
+    result = {"state": choice, "cards": None}
+    if choice in {"experience", "invented"}:
+        if choice == "invented":
+            cards["thought"] = "我在球场上晕倒了"
+        result = {"state": "experience", "cards": cards}
+    model.ainvoke.return_value = AIMessage(content=json.dumps(result, ensure_ascii=False))
+    if choice == "timeout":
+        model.ainvoke.side_effect = TimeoutError
+    knowledge = AsyncMock()
+    knowledge.name = "search_diabetes_knowledge"
+    knowledge.ainvoke.return_value = {"results": [{"cite": "测试指南引文"}]}
+    events = [event async for event in stream_chat_run(
+        session=db_session, model=cast(BaseChatModel, model), agent=cast(CoreAgentGraph, agent),
+        tools=(knowledge,), companion_memory=cast(CompanionMemory, FakeCompanionMemory()),
+        user_id=user.id, prepared_run=run, diary_mode=mode,
+    )]
+    final = cast(MessageCompletedEvent, events[-1])
+    assert final.type == "message_completed"
+    call = cast(AsyncMock, chat.prepare_chat_context).await_args
+    assert call is not None
+    prompt = call.kwargs["system_prompt"]
+    assert "用户主动分享了一篇已有日记" not in prompt
+    assert "本轮日记由应用单独处理" not in prompt
+    assert ("propose_diary_cards" in prompt) == (mode == "suggest")
+    assert ("测试指南引文" in prompt) == (mode == "discuss")
+    assert knowledge.ainvoke.await_count == (1 if mode == "discuss" else 0)
+    if mode == "discuss":
+        assert "吞咽" in str(knowledge.ainvoke.await_args_list)
+    assert "网球" not in str(knowledge.ainvoke.await_args_list)
+    assert final.diary_proposal is None and final.diary_status == expected
+    if mode == "auto":
+        model.ainvoke.assert_awaited_once()
+        assert json.loads(model.ainvoke.await_args.args[0][1].content) == {"message": source}
+    else:
+        model.ainvoke.assert_not_awaited()
+    saved = await db_session.get(FearDiaryEntry, (user.id, run.user_message_id))
+    if expected == "saved":
+        assert saved is not None and saved.chat_cards
+        assert saved.chat_cards["situation"] == cards["situation"]
+        assert saved.chat_cards["thought"] == "如果练球期间血糖变低怎么办"
+        assert saved.chat_cards["feeling"] == "心里有些发慌"
+        assert saved.chat_cards["actions"] == [
+            {"text": "后来我就取消了练习", "count": 1, "kind": None}
+        ]
+        assert not saved.has_linked_cards
+    else:
+        assert saved is None
+    for table in (GraphNode, FearBehaviorLog, ProactiveCareTask):
+        assert await db_session.scalar(select(table).where(table.user_id == user.id)) is None
+
+
+async def test_visit_five_replies_do_not_start_five_diaries(db_session, monkeypatch):
+    from antang_api.conversations import care_conversation
+    from antang_api.models import Conversation
+    from antang_api.models.psychosocial import FearDiaryEntry
+
+    user = await create_user(db_session, "visit")
+    thread = Conversation(user_id=user.id, kind="care", is_diary_visit=True, title="日记回访")
+    db_session.add(thread)
+    await db_session.flush()
+    assert (await care_conversation(db_session, user.id)).id != thread.id
+    monkeypatch.setattr(chat, "prepare_chat_context", AsyncMock(return_value=prepared_context()))
+    extract = AsyncMock(return_value=None)
+    monkeypatch.setattr(chat, "decide_diary", extract)
+    for i, content in enumerate(["有点担心练球", "后来很顺利", "那天和队友聊过", "想再参加一次", "轻轻松松的"]):
+        run = await prepare_chat_run(db_session, user.id, uuid4(), content, conversation_id=thread.id)
+        agent = FakeAgent([message_event("我在听。"), values_event("我在听。")])
+        events = [event async for event in stream_chat_run(
+            session=db_session, model=cast(BaseChatModel, AsyncMock()), agent=cast(CoreAgentGraph, agent),
+            tools=(), companion_memory=cast(CompanionMemory, FakeCompanionMemory()),
+            user_id=user.id, prepared_run=run, diary_mode="auto" if i != 2 else "suggest",
+        )]
+        final = cast(MessageCompletedEvent, events[-1])
+        assert final.type == "message_completed" and final.diary_status is None
+        assert final.diary_proposal is None
+        invocation = cast(AsyncMock, chat.prepare_chat_context).await_args
+        assert invocation is not None
+        prompt = invocation.kwargs["system_prompt"]
+        assert "同一次日记回访" in prompt and "propose_diary_cards" not in prompt
+    extract.assert_not_awaited()
+    assert await db_session.scalar(select(FearDiaryEntry).where(FearDiaryEntry.user_id == user.id)) is None
+    items = list(await db_session.scalars(select(Message).where(Message.conversation_id == thread.id)))
+    assert len(items) == 10

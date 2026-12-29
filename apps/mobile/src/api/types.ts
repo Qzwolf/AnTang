@@ -80,6 +80,7 @@ export type ChatAttachment = {
 
 export type ChatMessage = {
   diaryEntryId?: string;
+  diaryStatus?: "saved" | "unavailable";
   diaryProposal?: ChatDiaryProposal;
   id: string;
   clientMessageId: string | null;
@@ -95,6 +96,8 @@ export type ChatMessage = {
 };
 
 export type MessageHistory = {
+  diaryConversationId?: string;
+  targetConversationId?: string;
   messages: ChatMessage[];
   nextBefore: string | null;
 };
@@ -502,6 +505,7 @@ export type AgentActivityEvent = {
 };
 
 export type MessageCompletedEvent = {
+  diaryStatus?: "saved" | "unavailable";
   diaryProposal?: ChatDiaryProposal;
   type: "message_completed";
   inputTokens: number;
@@ -904,11 +908,25 @@ export function parseMessageHistory(value: unknown): MessageHistory {
     throw new Error("message history.messages 必须是数组");
   }
   return {
+    ...(data.target_conversation_id == null ? {} : { targetConversationId: uuidValue(data.target_conversation_id, "target_conversation_id") }),
+    ...(data.diary_conversation_id == null ? {} : { diaryConversationId: uuidValue(data.diary_conversation_id, "diary_conversation_id") }),
     messages: data.messages.map(parseMessage),
     nextBefore:
       data.next_before === null
         ? null
         : uuidValue(data.next_before, "message history.next_before"),
+  };
+}
+
+export type DiaryInvitation = { messageId: string; conversationId: string; sentAt: string };
+
+export function parseDiaryInvitation(value: unknown): DiaryInvitation | null {
+  if (value === null) return null;
+  const obj = objectValue(value, "diary invitation");
+  return {
+    messageId: uuidValue(obj.message_id, "message_id"),
+    conversationId: uuidValue(obj.conversation_id, "conversation_id"),
+    sentAt: zonedDateTimeValue(obj.sent_at, "sent_at"),
   };
 }
 
@@ -2158,6 +2176,8 @@ export function parseChatStreamEvent(value: unknown): ChatStreamEvent {
     case "message_completed":
       return {
         type,
+        ...(data.diary_status === "saved" || data.diary_status === "unavailable"
+          ? { diaryStatus: data.diary_status } : {}),
         ...(data.diary_proposal == null ? {} : {
           diaryProposal: {
             ...parseCards(data.diary_proposal),

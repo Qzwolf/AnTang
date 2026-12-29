@@ -18,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
+from antang_api.companion_memory import lock_memory_bank
 from antang_api.database import get_session
 from antang_api.models import (
     CarePlan,
@@ -441,6 +442,7 @@ async def delete_account(
         raise unauthorized()
 
     if settings.hindsight_mode != "disabled":
+        await lock_memory_bank(session, user.id, wait=True)
         hindsight = getattr(request.app.state, "hindsight_client", None)
         if hindsight is not None:
             try:

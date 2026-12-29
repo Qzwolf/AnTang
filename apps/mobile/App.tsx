@@ -17,6 +17,7 @@ import { AuthScreen } from "./src/auth/AuthScreen";
 import { AdministrationScreen } from "./src/administration/AdministrationScreen";
 import { ClinicianApplicationScreen } from "./src/administration/ClinicianApplicationScreen";
 import { secureTokenStore } from "./src/auth/token-store";
+import { useDiaryPreference } from "./src/psychosocial/useDiaryPreference";
 import { ChatScreen, type ChatPage } from "./src/chat/ChatScreen";
 import { useGadgetbridge } from "./src/health-connect/useGadgetbridge";
 import { useHealthConnect } from "./src/health-connect/use-health-connect";
@@ -204,6 +205,11 @@ function PatientShell({
   onSignedOut: () => void;
 }) {
   const [tab, setTab] = useState<AppTabKey>("chat");
+  const diaryPreference = useDiaryPreference(user.id);
+  const [discussion, setDiscussion] = useState<string | null>(null);
+  const [diaryRevision, setDiaryRevision] = useState(0);
+  const [visitRequest, setVisitRequest] = useState<string | null>(null);
+  const [openDiary, setOpenDiary] = useState(false);
   const [pageRequest, setPageRequest] = useState<{
     page: ChatPage;
     id: number;
@@ -275,6 +281,14 @@ function PatientShell({
         >
           <ChatScreen
             api={api}
+            chatVisible={tab === "chat"}
+            visitRequest={visitRequest}
+            clearVisitRequest={() => setVisitRequest(null)}
+            autoDiary={diaryPreference.enabled && !diaryPreference.pending}
+            discussion={discussion}
+            closeDiscussion={() => setDiscussion(null)}
+            onDiarySaved={() => setDiaryRevision(n => n + 1)}
+            onOpenDiary={() => { setOpenDiary(true); setTab("mind"); }}
             gadgetbridge={gadgetbridge}
             healthConnect={healthConnect}
             onOpenProfile={() => setTab("profile")}
@@ -302,6 +316,12 @@ function PatientShell({
         >
           <MindScreen
             api={api}
+            diaryPreference={diaryPreference}
+            savedRevision={diaryRevision}
+            resumeVisit={id => { setVisitRequest(id); setTab("chat"); }}
+            openDiary={openDiary}
+            onDiaryOpened={() => setOpenDiary(false)}
+            discuss={text => { setDiscussion(text); setTab("chat"); }}
             onOpenChat={() => setTab("chat")}
             onOpenCareSettings={() => openPage("care")}
             onOpenRecord={openRecordAt}

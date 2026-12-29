@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from antang_api.models import Conversation, Message
+from antang_api.models.psychosocial import DiaryVisit
 
 CONVERSATION_TITLE_CHARS = 24
 CARE_CONVERSATION_TITLE = "关怀消息"
@@ -112,7 +113,8 @@ async def care_conversation(session: AsyncSession, user_id: UUID) -> Conversatio
 
     conversation = await session.scalar(
         select(Conversation)
-        .where(Conversation.user_id == user_id, Conversation.kind == "care")
+        .where(Conversation.user_id == user_id, Conversation.kind == "care",
+               Conversation.is_diary_visit.is_(False))
         .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .limit(1)
     )
@@ -129,15 +131,26 @@ async def care_conversation(session: AsyncSession, user_id: UUID) -> Conversatio
 async def list_conversations(
     session: AsyncSession, user_id: UUID, *, limit: int = 50
 ) -> list[Conversation]:
-    """只列患者自己开的对话，按最近消息排序；没有消息的会话排在最后。
+    """侧边栏也列出本人有已送达日记回访的会话，兼容没有独立回访页的客户端。"""
 
-    主动关怀那段（kind='care'）不进这个列表：它和患者主动发起的对话混在一起读起来很怪。
-    """
-
+    has_visit = (
+        select(DiaryVisit.task_id)
+        .join(Message, Message.id == DiaryVisit.opening_id)
+        .where(
+            DiaryVisit.user_id == user_id,
+            Message.user_id == user_id,
+            Message.conversation_id == Conversation.id,
+        )
+        .exists()
+    )
     return list(
         await session.scalars(
             select(Conversation)
-            .where(Conversation.user_id == user_id, Conversation.kind == "chat")
+            .where(
+                Conversation.user_id == user_id,
+                (Conversation.kind == "chat")
+                | ((Conversation.kind == "care") & has_visit),
+            )
             .order_by(
                 Conversation.last_message_at.desc().nulls_last(),
                 Conversation.created_at.desc(),

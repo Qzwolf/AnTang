@@ -206,6 +206,13 @@ class ToolPersistenceMiddleware(
         if not isinstance(context, AgentContext):
             raise RuntimeError("模型调用缺少 AgentContext")
 
+        # A shared diary is already saved. Remove the draft tool from the model's
+        # schema as well as its instructions, including on later tool rounds.
+        if not context.diary_source:
+            request = request.override(tools=[
+                tool for tool in request.tools
+                if (tool.get("name") if isinstance(tool, dict) else tool.name) != "propose_diary_cards"
+            ])
         completed_rounds = len(
             _tool_rounds(request.messages, context.input_message_count)
         )

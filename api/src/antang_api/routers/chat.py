@@ -38,6 +38,7 @@ from antang_api.conversations import (
     create_chat_conversation,
     list_conversations,
 )
+from antang_api.psychosocial.visits import is_visit
 from antang_api.database import get_session
 from antang_api.models import (
     AgentRun,
@@ -53,6 +54,7 @@ from antang_api.schemas.chat import (
     ChatAttachmentResponse,
     ChatMessageResponse,
     ConversationListResponse,
+    DiaryMode,
     ConversationResponse,
     LiveHeartRateReading,
     MessageHistoryResponse,
@@ -173,6 +175,7 @@ def _stream_response(
     user: User,
     prepared_run: PreparedChatRun,
     live_heart_rate: LiveHeartRateReading | None = None,
+    diary_mode: DiaryMode = "suggest",
 ) -> StreamingResponse:
     model = cast(BaseChatModel, http_request.app.state.chat_model)
     agent = cast(CoreAgentGraph, http_request.app.state.core_agent)
@@ -192,6 +195,7 @@ def _stream_response(
             user_id=user.id,
             prepared_run=prepared_run,
             live_heart_rate=live_heart_rate,
+            diary_mode=diary_mode,
         ):
             yield encode_stream_event(event)
 
@@ -259,6 +263,7 @@ async def send_message(
         user,
         prepared_run,
         request.live_heart_rate,
+        request.diary_mode if request.attachment_id is None else "suggest",
     )
 
 
@@ -392,7 +397,9 @@ async def get_message_history(
     page = newest_first[:limit]
     next_before = page[-1].id if has_more else None
 
+    in_visit = conversation_id is not None and await is_visit(session, user.id, conversation_id)
     return MessageHistoryResponse(
+        diary_conversation_id=conversation_id if in_visit else None,
         messages=await _message_responses(session, list(reversed(page))),
         next_before=next_before,
     )
@@ -428,6 +435,7 @@ async def get_message_window(
                     select(Message)
                     .where(
                         Message.user_id == user.id,
+                        Message.conversation_id == target.conversation_id,
                         Message.id < target.id,
                     )
                     .order_by(Message.id.desc())
@@ -441,13 +449,19 @@ async def get_message_window(
             select(Message)
             .where(
                 Message.user_id == user.id,
+                Message.conversation_id == target.conversation_id,
                 Message.id > target.id,
             )
             .order_by(Message.id)
             .limit(25)
         )
     )
+    visit_thread = target.conversation_id
+    if visit_thread and not await is_visit(session, user.id, visit_thread):
+        visit_thread = None
     return MessageHistoryResponse(
+        diary_conversation_id=visit_thread,
+        target_conversation_id=target.conversation_id,
         messages=await _message_responses(
             session,
             [*previous, target, *following],

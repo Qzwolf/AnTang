@@ -29,6 +29,8 @@ from antang_api.agents.core import (
 from antang_api.agents.promises import promise_target, unbacked_promise
 from antang_api.agents.relative_day import describe_today
 from antang_api.agents.runtime import AgentContext, ToolActivity
+from antang_api.psychosocial.auto_diary import DiaryDecision, decide_diary, store_private_diary
+from antang_api.schemas.chat import DiaryMode
 from antang_api.schemas.diary_cards import ChatDiaryProposal
 from antang_api.citations import (
     VISIBLE_TURN_SEPARATOR,
@@ -87,12 +89,15 @@ from antang_api.proactive_care.behavior_signals import (
     behavior_signals,
     render_behavior_signal_context,
 )
+from antang_api.psychosocial.visits import is_visit
 from antang_api.proactive_care.service import record_user_activity
+from antang_api.proactive_care.diary_chat import handle_diary_request
 from antang_api.psychosocial import read_latest_assessment, render_guidance
 from antang_api.psychosocial.dual_risk import (
     recent_annotations,
     render_dual_risk_context,
 )
+from antang_api.psychosocial.diary_queries import diary_queries
 from antang_api.psychosocial.graphs import graph_snapshot, render_case_graph_context
 from antang_api.psychosocial.hypo_review import render_hypo_review_prompt
 from antang_api.behavioral import read_fear_summary, render_behavior_context
@@ -815,6 +820,38 @@ async def _cancel_chat_run(
     await session.commit()
 
 
+async def _diary_references(tools: Sequence[BaseTool], text: str) -> str:
+    """Use generic, non-personal queries. Never send the shared text to retrieval."""
+    knowledge = next((tool for tool in tools if tool.name == "search_diabetes_knowledge"), None)
+    if knowledge is None:
+        return ""
+    queries = diary_queries(text)
+    if not queries:
+        return ""
+    try:
+        async with asyncio.timeout(1.5):
+            payloads = await asyncio.gather(*(
+                knowledge.ainvoke({"request": {"query": query, "top_k": 1}}) for query in queries
+            ), return_exceptions=True)
+    except TimeoutError:
+        return ""
+    results = [
+        item for payload in payloads if isinstance(payload, dict)
+        for item in payload.get("results", []) if isinstance(item, dict)
+    ]
+    if not results:
+        return ""
+    return "\n\n[本轮已检索的指南资料]\n" + json.dumps(results, ensure_ascii=False)
+
+
+def _fresh_heart_rate(measured_at: datetime, now: datetime) -> bool:
+    """Match the phone's freshness window even if a request was queued."""
+    return (
+        measured_at.utcoffset() is not None
+        and timedelta(0) <= now - measured_at <= timedelta(seconds=30)
+    )
+
+
 async def stream_chat_run(
     session: AsyncSession,
     model: BaseChatModel,
@@ -824,12 +861,15 @@ async def stream_chat_run(
     user_id: UUID,
     prepared_run: PreparedChatRun,
     live_heart_rate: LiveHeartRateReading | None = None,
+    diary_mode: DiaryMode = "suggest",
 ) -> AsyncIterator[ChatStreamEvent]:
     """准备上下文、执行 Core Agent，并持续产生聊天流事件。"""
 
     started_at = time.perf_counter()
     streamed_parts: list[str] = []
     terminal_event: MessageCompletedEvent | MessageFailedEvent | None = None
+    diary_task: asyncio.Task[DiaryDecision | None] | None = None
+    receipt_saved = False
     current_activity: ActivityPhase | None = None
     active_tool_phases: dict[str, ActivityPhase] = {}
     has_completed_tool = False
@@ -850,6 +890,21 @@ async def stream_chat_run(
         current_activity = "thinking"
         yield AgentActivityEvent(phase=current_activity)
 
+        user_input = (await session.execute(select(Message.content, Message.created_at).where(
+            Message.id == prepared_run.user_message_id, Message.user_id == user_id,
+            Message.role == MessageRole.USER, Message.status == MessageStatus.COMPLETED,
+        ))).one()
+        source_text, sent_at = user_input
+        visiting = await is_visit(session, user_id, prepared_run.conversation_id)
+        receipt = await handle_diary_request(session, user_id, source_text or "", sent_at=sent_at)
+        if receipt is not None:
+            # The task, diary link and receipt commit together, before the first success byte.
+            await _complete_chat_run(session, prepared_run, receipt, 0, 0, [])
+            receipt_saved = True
+            yield TextDeltaEvent(delta=receipt)
+            yield MessageCompletedEvent(input_tokens=0, output_tokens=0, sources=[])
+            return
+
         health_profile_context = await render_core_profile(
             session,
             user_id,
@@ -861,13 +916,6 @@ async def stream_chat_run(
         # 行为与信念是「这个人实际做了什么、相信什么」，用来决定追问方向。
         behavior_context = render_behavior_context(
             await read_fear_summary(session, user_id=user_id, days=28),
-        )
-        # 日期口径必须显式告诉模型：凌晨一点说的「明天」是用户口中的明天，
-        # 不是日历上的次日，否则承诺的回访会晚一整天。
-        behavior_context = "\n".join(
-            part
-            for part in (describe_today(datetime.now(UTC)), behavior_context)
-            if part
         )
         # 患者自己记的血糖：模型只能从文字里猜，所以把近 7 天的读数摊开给它，
         # 并注明「自己记的、可能漏记」，免得被当成 CGM 曲线下判断。
@@ -940,6 +988,7 @@ async def stream_chat_run(
             if speech_cue is not None
             else ""
         )
+        memory_started = time.perf_counter()
         try:
             companion_memory_context = await companion_memory.prepare_context(
                 session,
@@ -953,8 +1002,9 @@ async def stream_chat_run(
             logger.bind(
                 user_id=str(user_id),
                 error_type=type(error).__name__,
-            ).opt(exception=True).warning("companion_memory_unavailable")
+            ).warning("companion_memory_unavailable")
             companion_memory_context = ""
+        memory_ms = round((time.perf_counter() - memory_started) * 1000)
         active_plans = list(
             await session.scalars(
                 select(CarePlan)
@@ -980,10 +1030,14 @@ async def stream_chat_run(
         care_settings = await session.get(ProactiveCareSettings, user_id)
         if care_settings is None:
             raise RuntimeError("用户缺少主动关怀设置")
+        local_now = datetime.now(ZoneInfo(care_settings.timezone))
+        behavior_context = "\n".join(
+            part for part in (describe_today(local_now), behavior_context) if part
+        )
         current_time_context = json.dumps(
             {
                 "timezone": care_settings.timezone,
-                "now": datetime.now(ZoneInfo(care_settings.timezone)).isoformat(),
+                "now": local_now.isoformat(),
             },
             ensure_ascii=False,
         )
@@ -996,13 +1050,10 @@ async def stream_chat_run(
             )
         )
         live_heart_rate_context = ""
-        if live_heart_rate is not None:
+        if live_heart_rate is not None and _fresh_heart_rate(
+            live_heart_rate.measured_at, datetime.now(UTC)
+        ):
             measured_at = live_heart_rate.measured_at
-            if measured_at.tzinfo is None:
-                # 手机没带时区时按用户自己的时区解释，不凭空当成 UTC。
-                measured_at = measured_at.replace(
-                    tzinfo=ZoneInfo(care_settings.timezone),
-                )
             live_heart_rate_context = json.dumps(
                 {
                     "beats_per_minute": live_heart_rate.beats_per_minute,
@@ -1025,7 +1076,18 @@ async def stream_chat_run(
             glucose_context=glucose_context,
             hypo_review_context=hypo_review_context,
             speech_cue_context=speech_cue_context,
+            offer_diary=not visiting and diary_mode == "suggest",
         )
+
+        if visiting:
+            rendered_system_prompt += (
+                "\n这是用户主动接续的同一次日记回访。接着本段聊天回应，短句结合上一问理解，"
+                "不推断用户参加了计划中的活动或事后安全，也不把回避后的结果当作参加后的证据。"
+                "允许用户更正、暂缓或结束。不要逐句建议另存日记，不向用户复述内部规则。"
+                "当前危险信号仍按原有安全规则优先处理。"
+            )
+        if diary_mode == "discuss":
+            rendered_system_prompt += await _diary_references(tools, source_text or "")
 
         prepared_context = await prepare_chat_context(
             session=session,
@@ -1042,6 +1104,8 @@ async def stream_chat_run(
             tools=tools,
             conversation_id=prepared_run.conversation_id,
         )
+        prepare_ms = round((time.perf_counter() - started_at) * 1000)
+        first_text_ms: int | None = None
         run_log.bind(
             context_tokens=prepared_context.input_tokens,
             compacted=prepared_context.was_compacted,
@@ -1058,12 +1122,10 @@ async def stream_chat_run(
                 "stream_visibility": "user",
             },
         }
-        source_text = await session.scalar(select(Message.content).where(
-            Message.id == prepared_run.user_message_id, Message.user_id == user_id,
-            Message.role == MessageRole.USER,
-        ))
+        if not visiting and diary_mode == "auto" and source_text and source_text.strip():
+            diary_task = asyncio.create_task(decide_diary(model, source_text))
         runtime_context = AgentContext(
-            diary_source=source_text or "",
+            diary_source=(source_text or "") if not visiting and diary_mode == "suggest" else "",
             user_id=user_id,
             run_id=prepared_run.run_id,
             input_message_count=input_message_count,
@@ -1137,6 +1199,8 @@ async def stream_chat_run(
                     # App 收到普通文字后会隐藏状态栏；后续的
                     # reasoning 或工具事件必须可以重新显示它。
                     current_activity = None
+                    if first_text_ms is None:
+                        first_text_ms = round((time.perf_counter() - started_at) * 1000)
                     streamed_parts.append(delta)
                     yield TextDeltaEvent(delta=delta)
 
@@ -1209,7 +1273,7 @@ async def stream_chat_run(
             yield TextDeltaEvent(delta=f"\n\n{RECORD_NOT_SAVED_NOTICE}")
 
         proposal = None
-        if runtime_context.diary_proposals:
+        if not visiting and diary_mode == "suggest" and runtime_context.diary_proposals:
             proposal = ChatDiaryProposal(
                 source_message_id=prepared_run.user_message_id,
                 **runtime_context.diary_proposals[0].model_dump(),
@@ -1220,6 +1284,11 @@ async def stream_chat_run(
         if insulin_notice is not None:
             content = f"{content}\n\n{insulin_notice}"
             yield TextDeltaEvent(delta=f"\n\n{insulin_notice}")
+        diary_status = None
+        if diary_task is not None:
+            diary_status = await store_private_diary(
+                session, user_id, prepared_run.user_message_id, await diary_task,
+            )
         await _complete_chat_run(
             session=session,
             prepared_run=prepared_run,
@@ -1235,15 +1304,21 @@ async def stream_chat_run(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             latency_ms=latency_ms,
+            memory_ms=memory_ms,
+            prepare_ms=prepare_ms,
+            first_text_ms=first_text_ms,
             status=AgentRunStatus.COMPLETED.value,
         ).info("chat_run_finished")
         terminal_event = MessageCompletedEvent(
             diary_proposal=proposal,
+            diary_status=diary_status,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             sources=sources,
         )
     except (asyncio.CancelledError, GeneratorExit):
+        if receipt_saved:
+            raise
         # Starlette 取消流任务后，普通 await 也可能继续收到取消信号。
         # shield 保证终止状态先写入数据库。
         with CancelScope(shield=True):
@@ -1272,6 +1347,11 @@ async def stream_chat_run(
             error_type=type(error).__name__,
         ).error("chat_run_failed")
         terminal_event = MessageFailedEvent(error_type=type(error).__name__)
+    finally:
+        if diary_task is not None and not diary_task.done():
+            diary_task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(diary_task, return_exceptions=True)
 
     if terminal_event is None:
         raise RuntimeError("聊天流缺少结束事件")

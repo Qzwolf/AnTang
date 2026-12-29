@@ -260,3 +260,29 @@ async def test_a_lab_reading_never_carries_a_meter(
     )
 
     assert reading.source_device == ""
+
+
+def test_glucose_sources_and_live_reading_window() -> None:
+    from antang_api.chat import _fresh_heart_rate
+
+    now = datetime.now(UTC)
+    assert _fresh_heart_rate(now - timedelta(seconds=30), now)
+    assert not _fresh_heart_rate(now - timedelta(seconds=31), now)
+    assert not _fresh_heart_rate(now + timedelta(seconds=1), now)
+    assert not _fresh_heart_rate(now.replace(tzinfo=None), now)
+    recent = [
+        GlucoseReading(user_id=uuid4(), value_mg_dl=100, measured_at=now,
+                       context="other", source=source)
+        for source in ("manual", "lab", "cgm", "fingerstick", "unknown")
+    ]
+    summary = GlucoseSummary(
+        days=7, count=5, average_mg_dl=100, minimum_mg_dl=100, maximum_mg_dl=100,
+        target_low_mg_dl=70, target_high_mg_dl=180, below_target_count=0,
+        in_target_count=5, above_target_count=0, below_70_count=0,
+    )
+    block = render_glucose_context(days=7, summary=summary, recent=recent)
+    for label in ("手动记录", "医院化验", "动态血糖传感器", "指尖血", "来源未注明"):
+        assert label in block
+    assert "自己记的" not in block
+    prompt = render_core_system_prompt("档案", glucose_context=block)
+    assert "不得把手环心率当成血糖" in prompt and "不得自行开展分级暴露" in prompt

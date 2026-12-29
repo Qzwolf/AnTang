@@ -310,7 +310,7 @@ def render_glucose_context(
     summary: GlucoseSummary,
     recent: list[GlucoseReading],
 ) -> str:
-    """把患者自己记的血糖摊成模型能读的一段。
+    """把分来源的单次血糖摊成模型能读的一段。
 
     只陈述数字与情境，不给判断：模型据此接话，判读留给对话本身。
     """
@@ -319,7 +319,7 @@ def render_glucose_context(
     if count == 0:
         return ""
 
-    lines = [f"[血糖记录：患者自己记的，近 {days} 天 {count} 次]"]
+    lines = [f"[血糖记录：单次读数，近 {days} 天 {count} 次]"]
     average = summary["average_mg_dl"]
     parts = []
     if average is not None:
@@ -351,16 +351,23 @@ def render_glucose_context(
         )
 
     if recent:
-        lines.append("最近几次（时间 | 数值 | 情境）：")
+        sources = {
+            "manual": "手动记录（测量方式未注明）",
+            "fingerstick": "指尖血",
+            "lab": "医院化验",
+            "cgm": "动态血糖传感器或报告",
+        }
+        lines.append("最近几次（时间 | 数值 | 情境 | 来源）：")
         for reading in recent:
             label = GLUCOSE_CONTEXT_LABELS.get(reading.context, reading.context)
             lines.append(
                 f"- {measured_time_label(reading.measured_at, reading.measured_precision)} | "
-                f"{to_mmol(reading.value_mg_dl)} | {label}"
+                f"{to_mmol(reading.value_mg_dl)} | {label} | "
+                f"{sources.get(reading.source, '来源未注明')}"
             )
 
     lines.append(
-        "这些是患者自己记的，可能漏记，不是连续监测；不要拿一两次的波动说他"
+        "这些是离散读数，可能有缺失，不是连续监测。不要拿一两次的波动说他"
         "「失控」，也不要替他判读高低。"
     )
     return "\n".join(lines)

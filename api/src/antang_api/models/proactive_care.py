@@ -117,6 +117,7 @@ class ProactiveCareSettings(Base):
     psychological_contacts_paused: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(),
     )
+    local_reminder_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_psychological_pause_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     def blocks_psychological_contact(self, task: "ProactiveCareTask") -> bool:

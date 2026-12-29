@@ -199,6 +199,7 @@ async def test_one_optional_follow_up_can_be_cancelled_or_removed_with_entry(cli
     for _ in range(2):
         response = await client.put(follow, headers=owner, json=body)
         assert response.status_code == 200 and response.json()["status"] == "scheduled"
+        assert response.json()["topic"] is None
     different = {"due_at": (now + timedelta(days=3)).isoformat()}
     assert (await client.put(follow, headers=owner, json=different)).status_code == 409
     query = select(ProactiveCareTask).where(
@@ -211,7 +212,13 @@ async def test_one_optional_follow_up_can_be_cancelled_or_removed_with_entry(cli
     assert (await client.delete(follow, headers=owner)).status_code == 204
     assert (await client.get(path, headers=owner)).json()[0]["follow_up"] is None
     assert await db_session.scalar(query) is None
-    assert (await client.put(follow, headers=owner, json=body)).status_code == 200
+    topic = "和朋友打羽毛球的担心"
+    for bad_topic in (" ", "啊" * 81):
+        assert (await client.put(follow, headers=owner, json={**body, "topic": bad_topic})).status_code == 422
+    result = await client.put(follow, headers=owner, json={**body, "topic": topic})
+    assert result.status_code == 200 and result.json()["topic"] == topic
+    assert (await client.put(follow, headers=owner, json=body)).status_code == 409
+    assert (await client.get(path, headers=owner)).json()[0]["follow_up"]["topic"] == topic
     assert (await client.delete(entry, headers=owner)).status_code == 204
     assert await db_session.scalar(query) is None
 

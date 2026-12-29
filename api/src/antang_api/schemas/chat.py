@@ -38,12 +38,16 @@ class LiveHeartRateReading(BaseModel):
     device_name: str | None = Field(default=None, max_length=100)
 
 
+DiaryMode: TypeAlias = Literal["suggest", "auto", "discuss"]
+
+
 class SendMessageRequest(BaseModel):
     """手机发送一条用户消息时提交的数据。"""
 
     # 手机生成。同一次发送即使因网络问题重试，也继续使用同一个 ID。
     client_message_id: UUID
     content: MessageContent
+    diary_mode: DiaryMode = "suggest"
     attachment_id: UUID | None = None
     # 发到哪一段对话；老客户端不带，就接到最近一段。
     conversation_id: UUID | None = None
@@ -133,6 +137,9 @@ class MessageCompletedEvent(BaseModel):
 
     type: Literal["message_completed"] = "message_completed"
     diary_proposal: ChatDiaryProposal | None = Field(default=None, exclude_if=lambda v: v is None)
+    diary_status: Literal["saved", "unavailable"] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     input_tokens: int
     output_tokens: int
     sources: list[ChatSource]
@@ -190,6 +197,8 @@ class MessageHistoryResponse(BaseModel):
 
     messages: list[ChatMessageResponse]
     next_before: UUID | None
+    diary_conversation_id: UUID | None = None
+    target_conversation_id: UUID | None = None
 
 
 class ConversationResponse(BaseModel):

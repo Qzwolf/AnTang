@@ -9,6 +9,7 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -42,6 +43,7 @@ class Conversation(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     kind: Mapped[str] = mapped_column(String(16), nullable=False, default="chat")
+    is_diary_visit: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     # 标题由第一条用户消息截断而来，不额外花一次模型调用。
     title: Mapped[str] = mapped_column(String(80), nullable=False, default="新对话")
     created_at: Mapped[datetime] = mapped_column(

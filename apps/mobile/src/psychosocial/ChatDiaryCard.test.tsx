@@ -55,10 +55,36 @@ test('only an explicit appointment books and cancellation is available', async (
   expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
   await tap('确认预约');
   expect(api.bookDiaryFollowUp).toHaveBeenCalledTimes(1);
+  expect(api.bookDiaryFollowUp.mock.calls[0][2]).toBeUndefined();
   const when = api.bookDiaryFollowUp.mock.calls[0][1];
   expect(when.getHours()).toBe(19);
   await tap('取消这次回访');
   expect(api.cancelDiaryFollowUp).toHaveBeenCalledWith(source);
+});
+
+test('只分享手填的话题，确认预约才发送', async () => {
+  api.bookDiaryFollowUp.mockImplementation(async (_id, due, topic) => ({ status: 'scheduled', due_at: due.toISOString(), topic }));
+  await act(async () => { tree = create(<DiaryFollowUp api={api} id={source} onClose={jest.fn()} />); });
+  await act(async () => tree.root.findByProps({ accessibilityLabel: '回访话题（选填）' }).props.onChangeText('  打羽毛球  '));
+  await tap('明天 19:00');
+  expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
+  await tap('确认预约');
+  expect(api.bookDiaryFollowUp).toHaveBeenCalledWith(source, expect.any(Date), '打羽毛球');
+});
+
+test('输入口语日期先预览，点确认才提交一次', async () => {
+  api.bookDiaryFollowUp.mockImplementation(async (_id, due) => ({ status: 'scheduled', due_at: due.toISOString() }));
+  await act(async () => { tree = create(<DiaryFollowUp api={api} id={source} onClose={jest.fn()} />); });
+  const field = () => tree.root.findByProps({ accessibilityLabel: '自选回访时间' });
+  await act(async () => field().props.onChangeText('明天5点'));
+  await tap('确认预约');
+  expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
+  await act(async () => field().props.onChangeText('明天下午5点'));
+  expect(JSON.stringify(tree.toJSON())).toContain('17:00');
+  expect(api.bookDiaryFollowUp).not.toHaveBeenCalled();
+  await tap('确认预约');
+  expect(api.bookDiaryFollowUp).toHaveBeenCalledTimes(1);
+  expect(api.bookDiaryFollowUp.mock.calls[0][1].getHours()).toBe(17);
 });
 
 test('validates local dates and parses the stream event without fabrication', () => {
@@ -68,4 +94,13 @@ test('validates local dates and parses the stream event without fabrication', ()
   const event = parseChatStreamEvent({ type: 'message_completed', sources: [], input_tokens: 1,
     output_tokens: 1, diary_proposal: proposal });
   expect(event).toMatchObject({ diaryProposal: proposal });
+});
+
+test('parses automatic sync independently from proposed cards', () => {
+  for (const status of ['saved', 'unavailable']) {
+    const event = parseChatStreamEvent({ type: 'message_completed', input_tokens: 1,
+      output_tokens: 1, sources: [], diary_status: status });
+    expect(event).toMatchObject({ diaryStatus: status });
+    expect(event).not.toHaveProperty('diaryProposal');
+  }
 });

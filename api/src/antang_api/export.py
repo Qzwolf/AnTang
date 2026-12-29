@@ -263,6 +263,7 @@ async def build_patient_export(session: AsyncSession, user: User) -> dict[str, A
                 "answer": row.answer,
                 "summary": row.summary,
                 "reflection": row.reflection,
+                "follow_up_topic": row.follow_up_topic,
                 "chat_cards": row.chat_cards,
             }
             for row in diary
